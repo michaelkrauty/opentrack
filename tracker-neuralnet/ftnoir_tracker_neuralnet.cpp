@@ -308,30 +308,96 @@ bool NeuralNetTracker::detect()
     // with the current ROI is too poor we have to run it again. This causes a
     // latency spike of maybe an additional 50%. But it only occurs when the user
     // moves his head far enough - or when the tracking ist lost ...
-    if (!last_localizer_roi_ || !last_roi_ || iou(*last_localizer_roi_, *last_roi_) < 0.25)
+
+    // PERIODIC RE-CHECK: Force localizer to run every N frames to find better targets
+    // This allows re-acquisition when user re-enters frame from different position
+    static int frames_since_localizer = 0;
+    frames_since_localizer++;
+    bool force_localizer = (frames_since_localizer >= 45);  // ~0.5 sec at 90fps
+
+    if (!last_localizer_roi_ || !last_roi_ || iou(*last_localizer_roi_, *last_roi_) < 0.25 || force_localizer)
     {
         auto [p, rect] = localizer_->run(grayscale_);
         inference_time += localizer_->last_inference_time_millis();
+        frames_since_localizer = 0;  // Reset counter
 
-        if (last_roi_ && iou(rect, *last_roi_) >= 0.25 && p > 0.5)
+        // Update debug stats with localizer results
+        {
+            QMutexLocker lck(&stats_mtx_);
+            debug_stats_.localizer_conf = p;
+            debug_stats_.localizer_size = cv::Size(int(rect.width), int(rect.height));
+        }
+
+        // Confidence threshold lowered from 0.5 to 0.01 to allow tracking at greater distances
+        if (last_roi_ && iou(rect, *last_roi_) >= 0.25 && p > 0.01)
         {
             // The new ROI matches the result from tracking, so the user is
             // still there and to not disturb recurrent models, we only update
             // ...
             last_localizer_roi_ = rect;
         }
-        else if (p > 0.5 && rect.height > 32 && rect.width > 32)
+        else if (p > 0.01 && rect.height > 32 && rect.width > 32)
         {
-            // Tracking probably got lost since the ROI's don't match, but the
-            // localizer still finds a face, so we use the ROI from the localizer
-            last_localizer_roi_ = rect;
-            last_roi_ = rect;
+            // Localizer found a face that doesn't overlap current track
+
+            // JUMP REJECTION: If we had a track, be suspicious of jumping to
+            // a low-confidence detection that's far from current position
+            if (last_roi_) {
+                float overlap = iou(rect, *last_roi_);
+
+                // Logic for accepting/rejecting new detections when we have an existing track:
+                // 1. Good overlap (>=0.15) = continuation of current track, accept
+                // 2. Low overlap + low conf (<0.4) = false positive, reject
+                // 3. Low overlap + medium conf (0.4-0.75) = suspicious, reject during periodic
+                // 4. Low overlap + high conf (>=0.75) = clear new target, accept
+
+                if (overlap >= 0.15) {
+                    // Good overlap - this is a continuation of current track
+                    // Only update localizer ROI, let pose estimator keep refining last_roi_
+                    // This prevents the "zoom reset" visual glitch during periodic checks
+                    last_localizer_roi_ = rect;
+                }
+                else if (p >= 0.75) {
+                    // Very high confidence despite low overlap - switch to new target
+                    qDebug() << "SWITCHING TARGET: high-conf detection conf=" << p
+                             << " iou=" << overlap;
+                    last_localizer_roi_ = rect;
+                    last_roi_ = rect;
+                    kalman_state_.initialized = false;  // Reset Kalman for new target
+                }
+                else {
+                    // Low overlap AND not high confidence - reject the jump
+                    qDebug() << "REJECTED JUMP: conf=" << p << " iou=" << overlap
+                             << " (need iou>=0.15 or conf>=0.75)";
+                    // Don't update ROIs - keep current track
+                }
+            } else {
+                // No previous track - REQUIRE HIGHER CONFIDENCE to start new track
+                // This prevents locking onto low-confidence garbage
+                if (p >= 0.35) {
+                    qDebug() << "NEW TRACK: conf=" << p << " size=" << rect.width << "x" << rect.height;
+                    last_localizer_roi_ = rect;
+                    last_roi_ = rect;
+                    kalman_state_.initialized = false;  // Reset Kalman for new target
+                } else {
+                    qDebug() << "REJECTED NEW TRACK: conf=" << p << " (need >=0.35)"
+                             << " size=" << rect.width << "x" << rect.height;
+                }
+            }
         }
         else
         {
-            // Tracking lost and no localization result. The user probably can't be seen.
+            // Tracking lost - show why
+            qDebug() << "TRACKING LOST (localizer): conf=" << p << " (need >0.01)"
+                     << " size=" << rect.width << "x" << rect.height << " (need >32x32)";
+
+            {
+                QMutexLocker lck(&stats_mtx_);
+                debug_stats_.state = "Lost";
+            }
             last_roi_.reset();
             last_localizer_roi_.reset();
+            kalman_state_.initialized = false;
         }
     }
 
@@ -339,6 +405,29 @@ bool NeuralNetTracker::detect()
     {
         // Last iteration the tracker failed to generate a trustworthy
         // roi and the localizer also cannot find a face.
+        {
+            QMutexLocker lck(&stats_mtx_);
+            debug_stats_.state = "Searching";
+            debug_stats_.tracking_roi_size = cv::Size(0, 0);
+            debug_stats_.last_iou = 0.f;
+        }
+        draw_gizmos({}, {});
+        return false;
+    }
+
+    // SANITY CHECK: If ROI has shrunk below minimum size, reset tracking
+    // This catches cases where we're tracking garbage that shrinks to nothing
+    if (last_roi_->width < 32 || last_roi_->height < 32)
+    {
+        qDebug() << "TRACKING RESET: ROI too small" << last_roi_->width << "x" << last_roi_->height
+                 << "(need 32x32) - forcing re-search";
+        {
+            QMutexLocker lck(&stats_mtx_);
+            debug_stats_.state = "Reset (ROI small)";
+        }
+        last_roi_.reset();
+        last_localizer_roi_.reset();
+        kalman_state_.initialized = false;
         draw_gizmos({}, {});
         return false;
     }
@@ -348,14 +437,36 @@ bool NeuralNetTracker::detect()
 
     if (!face)
     {
+        qDebug() << "TRACKING LOST (pose estimator): failed on ROI"
+                 << last_roi_->x << "," << last_roi_->y << " " << last_roi_->width << "x" << last_roi_->height;
+        {
+            QMutexLocker lck(&stats_mtx_);
+            debug_stats_.state = "Lost (pose)";
+        }
         last_roi_.reset();
+        kalman_state_.initialized = false;
         draw_gizmos({}, {});
         return false;
     }
 
     cv::Rect2f roi = expand(face->box, (float)settings_.roi_zoom);
 
+    // Compute IOU before filtering for debug display
+    float roi_iou = iou(*last_roi_, roi);
+
     last_roi_ = ewa_filter(*last_roi_, roi, float(settings_.roi_filter_alpha));
+
+    // FIX: Also update last_localizer_roi_ to track the refined ROI.
+    // This prevents localizer from re-triggering when its original box was too large.
+    last_localizer_roi_ = *last_roi_;
+
+    // Update debug stats with successful tracking info
+    {
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.state = "Tracking";
+        debug_stats_.tracking_roi_size = cv::Size(int(last_roi_->width), int(last_roi_->height));
+        debug_stats_.last_iou = roi_iou;
+    }
 
     QuatPose pose = compute_filtered_pose(*face);
     last_pose_ = pose;
@@ -406,17 +517,44 @@ QuatPose NeuralNetTracker::transform_to_world_pose(const cv::Quatf& face_rotatio
 
 QuatPose NeuralNetTracker::compute_filtered_pose(const PoseEstimator::Face& face)
 {
+    // Get raw world-space pose from network output
+    QuatPose raw_pose = transform_to_world_pose(face.rotation, face.center, face.size);
+
+    // Kalman plausibility filter (if enabled)
+    if (settings_.kalman_enabled && fps_ > 0.001)
+    {
+        float dt = 1.f / fps_;
+        float confidence = debug_stats_.localizer_conf;  // Use stored localizer confidence
+        kalman_predict(dt);
+
+        if (!kalman_validate_and_update(raw_pose.pos, dt, confidence))
+        {
+            // Measurement rejected as physically implausible
+            // Use Kalman predicted position instead
+            raw_pose.pos = kalman_state_.pos;
+            // Keep raw rotation - quaternion filtering is more complex
+        }
+    }
+
+    // Apply existing deadzone filter (if enabled)
     if (fps_ > 0.001 && last_pose_ && poseestimator_->has_uncertainty() && settings_.internal_filter_enabled)
     {
-        auto image2world = [this](const cv::Quatf& face_rotation, const cv::Point2f& face_xy, const float face_size)
-        { return this->transform_to_world_pose(face_rotation, face_xy, face_size); };
+        // Create a modified face struct with the (possibly corrected) position
+        // The deadzone filter expects image-space inputs, so we need to work around this
+        // by using the raw_pose directly after Kalman validation
+        auto image2world = [&raw_pose](const cv::Quatf& face_rotation, const cv::Point2f& face_xy, const float face_size)
+        {
+            // Return the Kalman-validated pose instead of re-transforming
+            (void)face_rotation; (void)face_xy; (void)face_size;
+            return raw_pose;
+        };
 
         return apply_filter(face, *last_pose_, 1. / fps_, std::move(image2world),
                             FiltParams{ float(settings_.deadzone_hardness), float(settings_.deadzone_size) });
     }
     else
     {
-        return transform_to_world_pose(face.rotation, face.center, face.size);
+        return raw_pose;
     }
 }
 
@@ -601,12 +739,12 @@ cv::Mat NeuralNetTracker::prepare_input_image(const video::frame& frame)
 
     img = img(make_crop_rect_multiple_of(img.size(), 4));
 
-    if (img.cols > 640)
+    if (img.cols > 9999)
     {
         cv::pyrDown(img, downsized_original_images_[0]);
         img = downsized_original_images_[0];
     }
-    if (img.cols > 640)
+    if (img.cols > 9999)
     {
         cv::pyrDown(img, downsized_original_images_[1]);
         img = downsized_original_images_[1];
@@ -670,6 +808,121 @@ std::tuple<cv::Size, double, double> NeuralNetTracker::stats() const
 {
     QMutexLocker lck(&stats_mtx_);
     return { resolution_, fps_, inference_time_ };
+}
+
+DebugStats NeuralNetTracker::debug_stats() const
+{
+    QMutexLocker lck(&stats_mtx_);
+    return debug_stats_;
+}
+
+void NeuralNetTracker::kalman_predict(float dt)
+{
+    if (!kalman_state_.initialized)
+        return;
+
+    // State prediction: constant velocity model
+    // pos_new = pos_old + vel * dt
+    kalman_state_.pos += kalman_state_.vel * dt;
+
+    // Covariance prediction: P = F*P*F' + Q
+    // Process noise increases uncertainty over time
+    float q_pos = 100.f * dt;   // Position process noise (mm²)
+    float q_vel = 500.f * dt;   // Velocity process noise (allows acceleration)
+
+    kalman_state_.pos_cov += kalman_state_.vel_cov * dt * dt + cv::Matx33f::eye() * q_pos;
+    kalman_state_.vel_cov += cv::Matx33f::eye() * q_vel;
+}
+
+bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos, float dt, float confidence)
+{
+    if (!kalman_state_.initialized)
+    {
+        // First measurement - initialize state
+        kalman_state_.pos = measured_pos;
+        kalman_state_.vel = cv::Vec3f(0, 0, 0);
+        kalman_state_.pos_cov = cv::Matx33f::eye() * 1000.f;
+        kalman_state_.vel_cov = cv::Matx33f::eye() * 500.f;
+        kalman_state_.initialized = true;
+
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.kalman_velocity = 0.f;
+        debug_stats_.kalman_innovation = 0.f;
+        return true;
+    }
+
+    // Innovation (measurement residual)
+    cv::Vec3f innovation = measured_pos - kalman_state_.pos;
+    float innovation_dist = cv::norm(innovation);
+
+    // Velocity implied by this measurement
+    float implied_velocity = innovation_dist / dt;
+
+    // Update debug stats
+    {
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.kalman_innovation = innovation_dist;
+    }
+
+    // HIGH CONFIDENCE OVERRIDE: If detector is very confident (>=0.7),
+    // trust it even if position seems "impossible". This handles the case
+    // where a real face appears in front of a background object we were tracking.
+    if (confidence >= 0.7f && implied_velocity > settings_.max_velocity)
+    {
+        qDebug() << "KALMAN RESET: high-conf override, conf=" << confidence
+                 << " implied_vel=" << int(implied_velocity);
+        kalman_state_.pos = measured_pos;
+        kalman_state_.vel = cv::Vec3f(0, 0, 0);
+        kalman_state_.pos_cov = cv::Matx33f::eye() * 1000.f;
+        kalman_state_.vel_cov = cv::Matx33f::eye() * 500.f;
+        return true;
+    }
+
+    // REJECT if velocity exceeds physical limit
+    float max_vel = settings_.max_velocity;
+    if (implied_velocity > max_vel)
+    {
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.state = QString("Rejected (v=%1)").arg(int(implied_velocity));
+        return false;  // Don't update state
+    }
+
+    // Mahalanobis distance check (statistical outlier detection)
+    // Measurement noise - assume ~10mm accuracy from network
+    cv::Matx33f R = cv::Matx33f::eye() * 100.f;  // Measurement noise covariance
+    cv::Matx33f S = kalman_state_.pos_cov + R;   // Innovation covariance
+    cv::Matx33f S_inv = S.inv();
+    cv::Vec3f S_inv_innov = S_inv * innovation;
+    float mahal_dist_sq = innovation.dot(S_inv_innov);
+    float mahal_dist = std::sqrt(std::max(0.f, mahal_dist_sq));
+
+    // 5-sigma gate - very permissive, only rejects extreme outliers
+    if (mahal_dist > 5.0f)
+    {
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.state = QString("Rejected (s=%1)").arg(mahal_dist, 0, 'f', 1);
+        return false;
+    }
+
+    // ACCEPT - standard Kalman update
+    cv::Matx33f K = kalman_state_.pos_cov * S_inv;  // Kalman gain
+    cv::Vec3f pos_correction = K * innovation;
+    kalman_state_.pos += pos_correction;
+
+    // Update velocity estimate with exponential smoothing
+    cv::Vec3f measured_vel = innovation / dt;
+    kalman_state_.vel = measured_vel * 0.3f + kalman_state_.vel * 0.7f;
+
+    // Update covariance: P = (I - K) * P
+    kalman_state_.pos_cov = (cv::Matx33f::eye() - K) * kalman_state_.pos_cov;
+
+    // Update debug stats with velocity
+    {
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.kalman_velocity = cv::norm(kalman_state_.vel);
+    }
+
+    return true;
 }
 
 QString NeuralNetTracker::get_posenet_filename() const
@@ -808,11 +1061,29 @@ void NeuralNetDialog::status_poll()
     if (!tracker_)
     {
         status = tr("Tracker Offline");
+        ui_.debugOutput->setPlainText("Tracker Offline");
     }
     else
     {
         auto [res, fps, inference_time] = tracker_->stats();
         status = tr("%1x%2 @ %3 FPS / Inference: %4 ms").arg(res.width).arg(res.height).arg(int(fps)).arg(inference_time, 0, 'f', 1);
+
+        // Update debug panel
+        auto dbg = tracker_->debug_stats();
+        QString debugText;
+        debugText += QString("State: %1\n").arg(dbg.state);
+        debugText += QString("Localizer: conf=%1  size=%2x%3\n")
+            .arg(dbg.localizer_conf, 0, 'f', 2)
+            .arg(dbg.localizer_size.width)
+            .arg(dbg.localizer_size.height);
+        debugText += QString("ROI: %1x%2  IOU=%3\n")
+            .arg(dbg.tracking_roi_size.width)
+            .arg(dbg.tracking_roi_size.height)
+            .arg(dbg.last_iou, 0, 'f', 2);
+        debugText += QString("Kalman: vel=%1mm/s  innov=%2mm")
+            .arg(int(dbg.kalman_velocity))
+            .arg(int(dbg.kalman_innovation));
+        ui_.debugOutput->setPlainText(debugText);
     }
     ui_.resolution_display->setText(status);
 }

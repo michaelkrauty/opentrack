@@ -24,6 +24,10 @@
         <translation>缩放比例</translation>
     </message>
     <message>
+        <source>Tracking Debug</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Diagonal FOV</source>
         <translation>对角线视场角</translation>
     </message>

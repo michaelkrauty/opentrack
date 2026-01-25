@@ -58,6 +58,10 @@ Bitte nicht rollen oder die Position ändern.</translation>
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Tracking Debug</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Camera Configuration</source>
         <translation>Kamera-Konfiguration</translation>
     </message>

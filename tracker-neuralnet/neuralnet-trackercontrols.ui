@@ -527,6 +527,43 @@ Don't roll or change position.</string>
     </widget>
    </item>
    <item row="8" column="0">
+    <widget class="QGroupBox" name="debugGroup">
+     <property name="title">
+      <string>Tracking Debug</string>
+     </property>
+     <layout class="QVBoxLayout" name="debugLayout">
+      <item>
+       <widget class="QPlainTextEdit" name="debugOutput">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>70</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>16777215</width>
+          <height>100</height>
+         </size>
+        </property>
+        <property name="font">
+         <font>
+          <family>monospace</family>
+          <pointsize>9</pointsize>
+         </font>
+        </property>
+        <property name="readOnly">
+         <bool>true</bool>
+        </property>
+        <property name="plainText">
+         <string notr="true">Tracker Offline</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item row="9" column="0">
     <widget class="QDialogButtonBox" name="buttonBox">
      <property name="standardButtons">
       <set>QDialogButtonBox::StandardButton::Cancel|QDialogButtonBox::StandardButton::Ok</set>
@@ -625,7 +662,7 @@ Don't roll or change position.</string>
            <number>35</number>
           </property>
           <property name="maximum">
-           <number>90</number>
+           <number>150</number>
           </property>
          </widget>
         </item>

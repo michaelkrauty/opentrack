@@ -61,6 +61,10 @@ Don&apos;t roll or change position.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Tracking Debug</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>MJPEG</source>
         <translation type="unfinished"></translation>
     </message>

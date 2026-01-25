@@ -62,13 +62,14 @@ struct resolution_tuple
     int height;
 };
 
-static const std::array<resolution_tuple, 9> resolution_choices = { {
+static const std::array<resolution_tuple, 10> resolution_choices = { {
     { 320, 240 },
     { 640, 480 },
     { 800, 600 },
     { 1024, 768 },
     { 1280, 720 },
     { 1920, 1080 },
+    { 1920, 1200 },
     { 2560, 1440 },
     { 3840, 2160 },
     { 0, 0 },
@@ -91,6 +92,8 @@ struct Settings : opts
     value<double> deadzone_hardness{ b, "deadzone-hardness", 1.5 };
     value<QString> posenet_file{ b, "posenet-file", "head-pose-0.4-big-int8.onnx" };
     value<bool> internal_filter_enabled{ b, "internal-filter-enabled", true };
+    value<bool> kalman_enabled{ b, "kalman-enabled", true };
+    value<double> max_velocity{ b, "max-velocity", 3000. };  // mm/s (3 m/s)
     Settings();
 };
 
@@ -100,6 +103,26 @@ struct CamIntrinsics
     float focal_length_h;
     float fov_w;
     float fov_h;
+};
+
+struct DebugStats
+{
+    float localizer_conf = 0.f;
+    cv::Size localizer_size = {0, 0};
+    cv::Size tracking_roi_size = {0, 0};
+    float last_iou = 0.f;
+    QString state = "Offline";
+    float kalman_velocity = 0.f;     // Current velocity estimate (mm/s)
+    float kalman_innovation = 0.f;   // Last measurement residual (mm)
+};
+
+struct KalmanState
+{
+    cv::Vec3f pos = {0, 0, 0};       // Position (mm)
+    cv::Vec3f vel = {0, 0, 0};       // Velocity (mm/s)
+    cv::Matx33f pos_cov = cv::Matx33f::eye() * 10000.f;  // Position covariance
+    cv::Matx33f vel_cov = cv::Matx33f::eye() * 1000.f;   // Velocity covariance
+    bool initialized = false;
 };
 
 class NeuralNetTracker : protected virtual QThread, public ITracker
@@ -113,6 +136,7 @@ public:
     void run() override;
     Affine pose();
     std::tuple<cv::Size, double, double> stats() const;
+    DebugStats debug_stats() const;
 
     QMutex camera_mtx_;
     std::unique_ptr<video::impl::camera> camera_;
@@ -131,6 +155,9 @@ private:
     // Compute the pose in 3d space taking the network outputs
     QuatPose transform_to_world_pose(const cv::Quatf& face_rotation, const cv::Point2f& face_xy, const float face_size) const;
     QString get_posenet_filename() const;
+    // Kalman filter for physical plausibility checking
+    void kalman_predict(float dt);
+    bool kalman_validate_and_update(const cv::Vec3f& measured_pos, float dt, float confidence);
 
     Settings settings_;
 
@@ -153,6 +180,7 @@ private:
     double fps_ = 0;
     double inference_time_ = 0;
     cv::Size resolution_ = {};
+    mutable DebugStats debug_stats_;
 
     static constexpr double RC = .25;
     int num_threads_ = 1;
@@ -161,6 +189,7 @@ private:
     QMutex mtx_ = {}; // Protects the pose
     std::optional<QuatPose> last_pose_ = {};
     Affine last_pose_affine_ = {};
+    KalmanState kalman_state_;
 
     Preview preview_;
     std::unique_ptr<cv_video_widget> video_widget_;
