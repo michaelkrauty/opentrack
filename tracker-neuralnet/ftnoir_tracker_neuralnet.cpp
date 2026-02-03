@@ -1079,11 +1079,11 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     }
 
     // FULL PATH: Mahalanobis distance check for larger movements
-    // Measurement noise - assume ~10mm accuracy from network
-    cv::Matx33f R = IDENTITY_3x3 * 100.f;  // Measurement noise covariance
-    cv::Matx33f S = kalman_state_.pos_cov + R;   // Innovation covariance
-    cv::Matx33f S_inv = S.inv();
-    cv::Vec3f S_inv_innov = S_inv * innovation;
+    // Measurement noise - assume ~10mm accuracy from network (R = I * 100)
+    // S = P + R, using pre-allocated tmp_S
+    kalman_state_.tmp_S = kalman_state_.pos_cov + IDENTITY_3x3 * 100.f;
+    kalman_state_.tmp_S_inv = kalman_state_.tmp_S.inv();
+    cv::Vec3f S_inv_innov = kalman_state_.tmp_S_inv * innovation;
     float mahal_dist_sq = innovation.dot(S_inv_innov);
     float mahal_dist = std::sqrt(std::max(0.f, mahal_dist_sq));
 
@@ -1096,8 +1096,8 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     }
 
     // ACCEPT - standard Kalman update
-    cv::Matx33f K = kalman_state_.pos_cov * S_inv;  // Kalman gain
-    cv::Vec3f pos_correction = K * innovation;
+    kalman_state_.tmp_K = kalman_state_.pos_cov * kalman_state_.tmp_S_inv;  // Kalman gain
+    cv::Vec3f pos_correction = kalman_state_.tmp_K * innovation;
     kalman_state_.pos += pos_correction;
 
     // Update velocity estimate with exponential smoothing
@@ -1105,7 +1105,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     kalman_state_.vel = measured_vel * 0.3f + kalman_state_.vel * 0.7f;
 
     // Update covariance: P = (I - K) * P
-    kalman_state_.pos_cov = (IDENTITY_3x3 - K) * kalman_state_.pos_cov;
+    kalman_state_.pos_cov = (IDENTITY_3x3 - kalman_state_.tmp_K) * kalman_state_.pos_cov;
 
     // Update debug stats with velocity
     {

@@ -128,6 +128,10 @@ struct KalmanState
     cv::Matx33f pos_cov = cv::Matx33f::eye() * 10000.f;  // Position covariance
     cv::Matx33f vel_cov = cv::Matx33f::eye() * 1000.f;   // Velocity covariance
     bool initialized = false;
+    // Pre-allocated temporaries for full Kalman update path (avoid per-frame allocation)
+    cv::Matx33f tmp_S{};       // Innovation covariance
+    cv::Matx33f tmp_S_inv{};   // Inverse of S
+    cv::Matx33f tmp_K{};       // Kalman gain
 };
 
 class NeuralNetTracker : protected virtual QThread, public ITracker
