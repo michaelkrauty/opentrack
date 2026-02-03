@@ -1017,7 +1017,8 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
 
     // Innovation (measurement residual)
     cv::Vec3f innovation = measured_pos - kalman_state_.pos;
-    float innovation_dist = cv::norm(innovation);
+    float innovation_dist_sq = innovation.dot(innovation);
+    float innovation_dist = std::sqrt(innovation_dist_sq);
 
     // Velocity implied by this measurement
     float implied_velocity = innovation_dist / dt;
@@ -1031,7 +1032,8 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // HIGH CONFIDENCE OVERRIDE: If detector is very confident (>=0.7),
     // trust it even if position seems "impossible". This handles the case
     // where a real face appears in front of a background object we were tracking.
-    if (confidence >= 0.7f && implied_velocity > settings_.max_velocity)
+    float max_vel = settings_.max_velocity;
+    if (confidence >= 0.7f && implied_velocity > max_vel)
     {
         qDebug() << "KALMAN RESET: high-conf override, conf=" << confidence
                  << " implied_vel=" << int(implied_velocity);
@@ -1043,7 +1045,6 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     }
 
     // REJECT if velocity exceeds physical limit
-    float max_vel = settings_.max_velocity;
     if (implied_velocity > max_vel) [[unlikely]]
     {
         QMutexLocker lck(&stats_mtx_);
@@ -1054,8 +1055,10 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // FAST PATH: Skip expensive matrix operations for small movements
     // When innovation < 5mm, Mahalanobis check would trivially pass and
     // simplified update is sufficient. Saves 3x3 matrix inversion per frame.
+    // Use squared comparison to avoid second sqrt
     constexpr float FAST_PATH_THRESHOLD = 5.0f;  // mm
-    if (innovation_dist < FAST_PATH_THRESHOLD) [[likely]]
+    constexpr float FAST_PATH_THRESHOLD_SQ = FAST_PATH_THRESHOLD * FAST_PATH_THRESHOLD;
+    if (innovation_dist_sq < FAST_PATH_THRESHOLD_SQ) [[likely]]
     {
         // Direct update toward measurement (high effective Kalman gain)
         kalman_state_.pos = kalman_state_.pos * 0.2f + measured_pos * 0.8f;
