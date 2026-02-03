@@ -42,9 +42,11 @@ public:
 #endif
     }
 
+    // Model input dimensions (public for warmup)
+    static constexpr int INPUT_IMG_WIDTH = 288;
+    static constexpr int INPUT_IMG_HEIGHT = 224;
+
 private:
-    inline static constexpr int INPUT_IMG_WIDTH = 288;
-    inline static constexpr int INPUT_IMG_HEIGHT = 224;
     Ort::Session session_{ nullptr };
     // Inputs / outputs
     cv::Mat scaled_frame_{}, input_mat_{};

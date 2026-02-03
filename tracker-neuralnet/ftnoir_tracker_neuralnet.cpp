@@ -749,6 +749,14 @@ bool NeuralNetTracker::load_and_initialize_model()
         qDebug() << "Loading pose net " << poseestimator_model_path_enc;
         poseestimator_.emplace(allocator_info_, Ort::Session{ env_, convert(poseestimator_model_path_enc).c_str(), opts }, using_gpu_);
 
+        // Warmup: Run dummy inference to populate ORT's memory allocation cache
+        // This moves first-frame allocation latency to startup
+        {
+            cv::Mat dummy_frame(Localizer::INPUT_IMG_HEIGHT, Localizer::INPUT_IMG_WIDTH, CV_8U, cv::Scalar(128));
+            localizer_->run(dummy_frame);
+            qDebug() << "tracker/neuralnet: Model warmup complete";
+        }
+
         // Report final status
         if (using_gpu_) {
             bool io_ok = localizer_->is_using_io_binding() && poseestimator_->is_using_io_binding();
