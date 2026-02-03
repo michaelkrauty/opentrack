@@ -1014,6 +1014,11 @@ void NeuralNetTracker::kalman_predict(float dt)
 
 bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos, float dt, float confidence)
 {
+    // Local variables for batched debug stats update (single mutex lock at end)
+    float local_kalman_velocity = 0.f;
+    float local_kalman_innovation = 0.f;
+    QString local_rejection_state;
+
     if (!kalman_state_.initialized)
     {
         // First measurement - initialize state
@@ -1023,6 +1028,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
         kalman_state_.vel_cov = IDENTITY_3x3 * 500.f;
         kalman_state_.initialized = true;
 
+        // Batch update at end
         QMutexLocker lck(&stats_mtx_);
         debug_stats_.kalman_velocity = 0.f;
         debug_stats_.kalman_innovation = 0.f;
@@ -1033,21 +1039,16 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     cv::Vec3f innovation = measured_pos - kalman_state_.pos;
     float innovation_dist_sq = innovation.dot(innovation);
     float innovation_dist = std::sqrt(innovation_dist_sq);
+    local_kalman_innovation = innovation_dist;
 
     // Velocity implied by this measurement
     float implied_velocity = innovation_dist / dt;
-
-    // Update debug stats
-    {
-        QMutexLocker lck(&stats_mtx_);
-        debug_stats_.kalman_innovation = innovation_dist;
-    }
 
     // HIGH CONFIDENCE OVERRIDE: If detector is very confident (>=0.7),
     // trust it even if position seems "impossible". This handles the case
     // where a real face appears in front of a background object we were tracking.
     float max_vel = settings_.max_velocity;
-    if (confidence >= 0.7f && implied_velocity > max_vel)
+    if (implied_velocity > max_vel && confidence >= 0.7f)
     {
         qDebug() << "KALMAN RESET: high-conf override, conf=" << confidence
                  << " implied_vel=" << int(implied_velocity);
@@ -1055,14 +1056,21 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
         kalman_state_.vel = cv::Vec3f(0, 0, 0);
         kalman_state_.pos_cov = IDENTITY_3x3 * 1000.f;
         kalman_state_.vel_cov = IDENTITY_3x3 * 500.f;
+
+        // Batch update
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.kalman_innovation = local_kalman_innovation;
+        debug_stats_.kalman_velocity = 0.f;
         return true;
     }
 
     // REJECT if velocity exceeds physical limit
     if (implied_velocity > max_vel) [[unlikely]]
     {
+        local_rejection_state = QString("Rejected (v=%1)").arg(int(implied_velocity));
         QMutexLocker lck(&stats_mtx_);
-        debug_stats_.state = QString("Rejected (v=%1)").arg(int(implied_velocity));
+        debug_stats_.kalman_innovation = local_kalman_innovation;
+        debug_stats_.state = local_rejection_state;
         return false;  // Don't update state
     }
 
@@ -1088,10 +1096,11 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
         for (int i = 0; i < 3; ++i)
             kalman_state_.pos_cov(i, i) = std::min(kalman_state_.pos_cov(i, i), 2000.f);
 
-        {
-            QMutexLocker lck(&stats_mtx_);
-            debug_stats_.kalman_velocity = cv::norm(kalman_state_.vel);
-        }
+        local_kalman_velocity = cv::norm(kalman_state_.vel);
+        // Batch update
+        QMutexLocker lck(&stats_mtx_);
+        debug_stats_.kalman_innovation = local_kalman_innovation;
+        debug_stats_.kalman_velocity = local_kalman_velocity;
         return true;
     }
 
@@ -1107,8 +1116,10 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // 5-sigma gate - very permissive, only rejects extreme outliers
     if (mahal_dist > 5.0f) [[unlikely]]
     {
+        local_rejection_state = QString("Rejected (s=%1)").arg(mahal_dist, 0, 'f', 1);
         QMutexLocker lck(&stats_mtx_);
-        debug_stats_.state = QString("Rejected (s=%1)").arg(mahal_dist, 0, 'f', 1);
+        debug_stats_.kalman_innovation = local_kalman_innovation;
+        debug_stats_.state = local_rejection_state;
         return false;
     }
 
@@ -1124,11 +1135,11 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // Update covariance: P = (I - K) * P
     kalman_state_.pos_cov = (IDENTITY_3x3 - kalman_state_.tmp_K) * kalman_state_.pos_cov;
 
-    // Update debug stats with velocity
-    {
-        QMutexLocker lck(&stats_mtx_);
-        debug_stats_.kalman_velocity = cv::norm(kalman_state_.vel);
-    }
+    local_kalman_velocity = cv::norm(kalman_state_.vel);
+    // Batch update: single lock for innovation + velocity
+    QMutexLocker lck(&stats_mtx_);
+    debug_stats_.kalman_innovation = local_kalman_innovation;
+    debug_stats_.kalman_velocity = local_kalman_velocity;
 
     return true;
 }
