@@ -105,6 +105,9 @@ struct CamIntrinsics
     float focal_length_h;
     float fov_w;
     float fov_h;
+    // Precomputed reciprocals for faster image_to_world() - multiplication vs division
+    float inv_focal_length_w;
+    float inv_focal_length_h;
 };
 
 // Rejection reason enum - avoids QString formatting in hot path

@@ -160,7 +160,12 @@ CamIntrinsics make_intrinsics(const cv::Mat& img, const Settings& settings)
       1 if we define f in terms of clip space where the image plane goes from -1 to 1. Because a is the half-width.
     */
 
-    return { (float)focal_length_w, (float)focal_length_h, (float)fov_w, (float)fov_h };
+    // Precompute reciprocals for image_to_world() - multiplication is faster than division
+    const float inv_focal_w = (float)(1.0 / focal_length_w);
+    const float inv_focal_h = (float)(1.0 / focal_length_h);
+
+    return { (float)focal_length_w, (float)focal_length_h, (float)fov_w, (float)fov_h,
+             inv_focal_w, inv_focal_h };
 }
 
 cv::Rect make_crop_rect_multiple_of(const cv::Size& size, int multiple)
@@ -221,8 +226,9 @@ cv::Vec3f image_to_world(float x, float y, float size, float reference_size_in_m
     */
     const float head_size_vertical = 2.f * size; // Size from the model is more like half the real vertical size of a human head.
     const float xpos = -(intrinsics.focal_length_w * image_size.width * 0.5f) / head_size_vertical * reference_size_in_mm;
-    const float zpos = (x / image_size.width * 2.f - 1.f) * xpos / intrinsics.focal_length_w;
-    const float ypos = (y / image_size.height * 2.f - 1.f) * xpos / intrinsics.focal_length_h;
+    // Use precomputed reciprocals for z/y position - multiplication instead of division
+    const float zpos = (x / image_size.width * 2.f - 1.f) * xpos * intrinsics.inv_focal_length_w;
+    const float ypos = (y / image_size.height * 2.f - 1.f) * xpos * intrinsics.inv_focal_length_h;
     return { xpos, ypos, zpos };
 }
 
