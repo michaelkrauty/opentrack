@@ -117,6 +117,8 @@ struct DebugStats
     float kalman_velocity = 0.f;     // Current velocity estimate (mm/s)
     float kalman_innovation = 0.f;   // Last measurement residual (mm)
     QString backend = "CPU";         // Execution backend: "TensorRT", "CUDA", or "CPU"
+    float frame_age_ms = 0.f;        // Time since frame dequeued
+    float total_latency_ms = 0.f;    // Dequeue to pose output
 };
 
 struct KalmanState

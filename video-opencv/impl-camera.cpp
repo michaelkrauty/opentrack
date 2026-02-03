@@ -1,14 +1,16 @@
 #include "impl.hpp"
-#include "compat/sleep.hpp"
 #include "video-property-page.hpp"
 
 #ifdef __linux__
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <linux/videodev2.h>
 #include <QDebug>
 #include <QString>
+#else
+#include <chrono>
 #endif
 
 #include <opencv2/core/utils/logger.hpp>
@@ -105,6 +107,10 @@ bool cam::start(info& args)
         cap->set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
 #endif
 
+    // Reduce buffer count for lower latency (default is often 4-6)
+    // With 2 buffers: max staleness = 2 frame periods (~22ms at 90fps)
+    cap->set(cv::CAP_PROP_BUFFERSIZE, 2);
+
     if (args.width > 0 && args.height > 0)
     {
         cap->set(cv::CAP_PROP_FRAME_WIDTH,  args.width);
@@ -141,22 +147,33 @@ bool cam::get_frame_()
     if (!is_open())
         return false;
 
-    for (unsigned i = 0; i < 10; i++)
+    // Single read attempt - driver already blocks until frame ready.
+    // The 10-retry × 50ms sleep loop added up to 500ms latency on transient failures.
+    // Let the caller handle retry timing instead (tracker sleeps 100ms on failure).
+    if (cap->read(mat))
     {
-        if (cap->read(mat))
-        {
-            frame_.data = mat.data;
-            frame_.width = mat.cols;
-            frame_.height = mat.rows;
-            frame_.stride = (int)mat.step.p[0];
-            if (mat.step.p[0] == (unsigned)frame_.width * mat.elemSize())
-                frame_.stride = cv::Mat::AUTO_STEP;
+        // Record dequeue timestamp
+#ifdef __linux__
+        struct timeval now;
+        gettimeofday(&now, nullptr);
+        frame_.dequeue_time_us = now.tv_sec * 1000000LL + now.tv_usec;
+#else
+        auto now = std::chrono::high_resolution_clock::now();
+        frame_.dequeue_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            now.time_since_epoch()).count();
+#endif
+        frame_.has_timestamp = true;
 
-            frame_.channels = mat.channels();
+        frame_.data = mat.data;
+        frame_.width = mat.cols;
+        frame_.height = mat.rows;
+        frame_.stride = (int)mat.step.p[0];
+        if (mat.step.p[0] == (unsigned)frame_.width * mat.elemSize())
+            frame_.stride = cv::Mat::AUTO_STEP;
 
-            return true;
-        }
-        portable::sleep(50);
+        frame_.channels = mat.channels();
+
+        return true;
     }
 
     return false;

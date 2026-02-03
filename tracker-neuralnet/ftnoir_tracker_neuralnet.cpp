@@ -40,6 +40,10 @@
 #include <string>
 #include <unordered_map>
 
+#ifdef __linux__
+#include <sys/time.h>
+#endif
+
 // Some demo code for onnx
 // https://github.com/microsoft/onnxruntime/blob/master/csharp/test/Microsoft.ML.OnnxRuntime.EndToEndTests.Capi/C_Api_Sample.cpp
 // https://github.com/leimao/ONNX-Runtime-Inference/blob/main/src/inference.cpp
@@ -612,7 +616,12 @@ bool NeuralNetTracker::load_and_initialize_model()
 
         // Enable aggressive graph optimization (fuses operators, optimizes memory)
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        qDebug() << "tracker/neuralnet: Graph optimization level: ALL";
+
+        // Enable memory pattern optimization - reduces per-inference allocation overhead
+        // by reusing memory patterns across repeated inference calls
+        opts.EnableMemPattern();
+
+        qDebug() << "tracker/neuralnet: Graph optimization level: ALL, MemPattern enabled";
 
         // GPU Execution Provider fallback chain: TensorRT -> CUDA -> CPU
         // Each provider is optional and gracefully falls back to the next
@@ -700,8 +709,12 @@ bool NeuralNetTracker::load_and_initialize_model()
         }
 
         // CPU thread settings (used as fallback for ops not supported by GPU, or if GPU disabled)
-        opts.SetIntraOpNumThreads(num_threads_);
-        opts.SetInterOpNumThreads(1);
+        // For small models, intra-op parallelism is most beneficial.
+        // Cap at 8 threads - diminishing returns beyond that for this model size.
+        int effective_threads = std::min(num_threads_, 8);
+        opts.SetIntraOpNumThreads(effective_threads);
+        opts.SetInterOpNumThreads(1);  // Model is sequential, keep inter-op at 1
+        qDebug() << "tracker/neuralnet: Using" << effective_threads << "CPU threads (requested:" << num_threads_ << ")";
         allocator_info_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
         localizer_.emplace(allocator_info_, Ort::Session{ env_, convert(localizer_model_path_enc).c_str(), opts }, using_gpu_);
@@ -789,6 +802,7 @@ void NeuralNetTracker::run()
     {
         is_visible_ = check_is_visible();
         auto t = clk.now();
+        int64_t frame_dequeue_us = 0;  // Frame dequeue time for latency calculation
         {
             QMutexLocker l(&camera_mtx_);
 
@@ -800,6 +814,9 @@ void NeuralNetTracker::run()
                 portable::sleep(100);
                 continue;
             }
+
+            // Store frame dequeue time for latency calculation
+            frame_dequeue_us = img.has_timestamp ? img.dequeue_time_us : 0;
 
             {
                 QMutexLocker lck{ &stats_mtx_ };
@@ -829,6 +846,23 @@ void NeuralNetTracker::run()
         intrinsics_ = make_intrinsics(grayscale_, settings_);
 
         detect();
+
+        // Calculate frame age (time from dequeue to now)
+        if (frame_dequeue_us > 0)
+        {
+#ifdef __linux__
+            struct timeval now;
+            gettimeofday(&now, nullptr);
+            int64_t now_us = now.tv_sec * 1000000LL + now.tv_usec;
+#else
+            auto now = std::chrono::high_resolution_clock::now();
+            int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                now.time_since_epoch()).count();
+#endif
+            QMutexLocker lck(&stats_mtx_);
+            debug_stats_.frame_age_ms = (now_us - frame_dequeue_us) / 1000.f;
+            debug_stats_.total_latency_ms = debug_stats_.frame_age_ms;
+        }
 
         if (is_visible_)
             preview_.copy_to_widget(*video_widget_);
@@ -1220,9 +1254,12 @@ void NeuralNetDialog::status_poll()
             .arg(dbg.tracking_roi_size.width)
             .arg(dbg.tracking_roi_size.height)
             .arg(dbg.last_iou, 0, 'f', 2);
-        debugText += QString("Kalman: vel=%1mm/s  innov=%2mm")
+        debugText += QString("Kalman: vel=%1mm/s  innov=%2mm\n")
             .arg(int(dbg.kalman_velocity))
             .arg(int(dbg.kalman_innovation));
+        debugText += QString("Latency: frame_age=%1ms  total=%2ms")
+            .arg(dbg.frame_age_ms, 0, 'f', 1)
+            .arg(dbg.total_latency_ms, 0, 'f', 1);
         ui_.debugOutput->setPlainText(debugText);
     }
     ui_.resolution_display->setText(status);

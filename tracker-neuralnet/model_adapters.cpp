@@ -689,10 +689,18 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
 cv::Mat PoseEstimator::last_network_input() const
 {
     assert(!input_mat_.empty());
-    cv::Mat ret;
-    input_mat_.convertTo(ret, CV_8U, 255., 127.);
-    cv::cvtColor(ret, ret, cv::COLOR_GRAY2RGB);
-    return ret;
+
+    // Reuse cached buffer if size matches to avoid per-frame allocation
+    if (cached_network_input_.size() != input_mat_.size() ||
+        cached_network_input_.type() != CV_8UC3)
+    {
+        cached_network_input_.create(input_mat_.size(), CV_8UC3);
+    }
+
+    cv::Mat temp;
+    input_mat_.convertTo(temp, CV_8U, 255., 127.);
+    cv::cvtColor(temp, cached_network_input_, cv::COLOR_GRAY2RGB);
+    return cached_network_input_;
 }
 
 double PoseEstimator::last_inference_time_millis() const

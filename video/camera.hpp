@@ -23,6 +23,10 @@ struct frame final
     // the `stride' member can have a special value of zero,
     // signifying stride equal to width * element size
     int width = 0, height = 0, stride = 0, channels = 0, channel_size = 1;
+
+    // Frame timing (microseconds since epoch)
+    int64_t dequeue_time_us = 0;  // When frame was returned from driver
+    bool has_timestamp = false;
 };
 
 } // ns video

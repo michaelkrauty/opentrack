@@ -138,6 +138,9 @@ private:
     bool has_uncertainty_ = false;
     bool pos_scale_uncertainty_is_matrix_ = false;
 
+    // Cached preview buffer (avoids per-frame allocation when debug preview enabled)
+    mutable cv::Mat cached_network_input_;
+
     // IO Binding support (GPU path)
     bool use_io_binding_ = false;
     std::unique_ptr<Ort::IoBinding> io_binding_;
