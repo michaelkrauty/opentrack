@@ -843,7 +843,19 @@ void NeuralNetTracker::run()
             }
         }
 
-        intrinsics_ = make_intrinsics(grayscale_, settings_);
+        // Cache intrinsics - only recompute when resolution or FOV changes
+        if (grayscale_.cols != cached_intrinsics_width_ ||
+            grayscale_.rows != cached_intrinsics_height_ ||
+            settings_.fov != cached_intrinsics_fov_)
+        {
+            intrinsics_ = make_intrinsics(grayscale_, settings_);
+            cached_intrinsics_width_ = grayscale_.cols;
+            cached_intrinsics_height_ = grayscale_.rows;
+            cached_intrinsics_fov_ = settings_.fov;
+            qDebug() << "tracker/neuralnet: Recomputed camera intrinsics for"
+                     << cached_intrinsics_width_ << "x" << cached_intrinsics_height_
+                     << "FOV" << cached_intrinsics_fov_;
+        }
 
         detect();
 

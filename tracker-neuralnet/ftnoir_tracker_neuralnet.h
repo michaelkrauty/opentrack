@@ -175,6 +175,10 @@ private:
     std::optional<PoseEstimator> poseestimator_;
 
     CamIntrinsics intrinsics_{};
+    // Cached intrinsics parameters to avoid recomputation every frame
+    int cached_intrinsics_width_ = 0;
+    int cached_intrinsics_height_ = 0;
+    int cached_intrinsics_fov_ = 0;
     cv::Mat grayscale_;
     std::array<cv::Mat, 2> downsized_original_images_ = {}; // Image pyramid
     std::optional<cv::Rect2f> last_localizer_roi_;
