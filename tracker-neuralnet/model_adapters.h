@@ -119,6 +119,7 @@ private:
     Ort::Session session_{ nullptr };  // ONNX's runtime context for running the model
     mutable Ort::Allocator allocator_; // Memory allocator for tensors
     // Inputs
+    cv::Mat cropped_buffer_{};               // Pre-allocated buffer for ROI extraction
     cv::Mat scaled_frame_{}, input_mat_{};   // Input. One is the original crop, the other is rescaled (?)
     std::vector<Ort::Value> input_val_;      // Tensors to put into the model
     std::vector<std::string> input_names_;   // Refers to the names in the onnx model.

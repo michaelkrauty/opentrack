@@ -506,14 +506,13 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
         // === GPU PREPROCESSING PATH ===
         // Extract ROI on CPU first - much smaller upload than full frame
         // (e.g., ~200x200 patch vs 1920x1200 full frame = ~50x less data)
-        cv::Mat cropped;
-        cv::getRectSubPix(frame, {patch_size, patch_size}, patch_center, cropped);
+        cv::getRectSubPix(frame, {patch_size, patch_size}, patch_center, cropped_buffer_);
 
         // Validate extraction succeeded
-        if (cropped.rows == patch_size && cropped.cols == patch_size) {
+        if (cropped_buffer_.rows == patch_size && cropped_buffer_.cols == patch_size) {
             try {
                 // Upload only the small ROI patch to GPU
-                gpu_frame_.upload(cropped, cuda_stream_);
+                gpu_frame_.upload(cropped_buffer_, cuda_stream_);
 
                 // Resize to model input size on GPU
                 // Note: cv::cuda::resize doesn't support INTER_AREA, use INTER_LINEAR
@@ -561,15 +560,14 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
 
     if (!gpu_preprocessing_used) {
         // === CPU PREPROCESSING PATH ===
-        cv::Mat cropped;
-        cv::getRectSubPix(frame, {patch_size, patch_size}, patch_center, cropped);
+        cv::getRectSubPix(frame, {patch_size, patch_size}, patch_center, cropped_buffer_);
 
         // Will get failure if patch_center is outside image boundaries
-        if (cropped.rows != patch_size || cropped.cols != patch_size)
+        if (cropped_buffer_.rows != patch_size || cropped_buffer_.cols != patch_size)
             return {};
 
         [[maybe_unused]] auto* p = input_mat_.ptr(0);
-        cv::resize(cropped, scaled_frame_, scaled_frame_.size(), 0, 0, cv::INTER_AREA);
+        cv::resize(cropped_buffer_, scaled_frame_, scaled_frame_.size(), 0, 0, cv::INTER_AREA);
         // Use simple linear normalization to match GPU path (1/255, -0.5)
         // This is faster than histogram-based normalize_brightness() and
         // provides consistent behavior between CPU and GPU preprocessing
