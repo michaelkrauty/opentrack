@@ -500,23 +500,20 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
 #if defined(HAVE_OPENCV_CUDA) && defined(HAVE_CUDA_TOOLKIT)
     if (use_gpu_preprocessing_ && use_io_binding_ && io_binding_) {
         // === GPU PREPROCESSING PATH ===
-        // Calculate ROI bounds (clamped to frame)
-        int half_patch = patch_size / 2;
-        int x0 = std::max(0, static_cast<int>(patch_center.x) - half_patch);
-        int y0 = std::max(0, static_cast<int>(patch_center.y) - half_patch);
-        int x1 = std::min(frame.cols, static_cast<int>(patch_center.x) + half_patch);
-        int y1 = std::min(frame.rows, static_cast<int>(patch_center.y) + half_patch);
+        // Extract ROI on CPU first - much smaller upload than full frame
+        // (e.g., ~200x200 patch vs 1920x1200 full frame = ~50x less data)
+        cv::Mat cropped;
+        cv::getRectSubPix(frame, {patch_size, patch_size}, patch_center, cropped);
 
-        // Check if ROI is valid (not too close to edge)
-        if (x1 - x0 >= patch_size / 2 && y1 - y0 >= patch_size / 2) {
+        // Validate extraction succeeded
+        if (cropped.rows == patch_size && cropped.cols == patch_size) {
             try {
-                // Upload frame to GPU
-                gpu_frame_.upload(frame, cuda_stream_);
+                // Upload only the small ROI patch to GPU
+                gpu_frame_.upload(cropped, cuda_stream_);
 
-                // Extract ROI and resize to model input size
+                // Resize to model input size on GPU
                 // Note: cv::cuda::resize doesn't support INTER_AREA, use INTER_LINEAR
-                cv::cuda::GpuMat roi = gpu_frame_(cv::Rect(x0, y0, x1-x0, y1-y0));
-                cv::cuda::resize(roi, gpu_scaled_, scaled_frame_.size(), 0, 0, cv::INTER_LINEAR, cuda_stream_);
+                cv::cuda::resize(gpu_frame_, gpu_scaled_, scaled_frame_.size(), 0, 0, cv::INTER_LINEAR, cuda_stream_);
 
                 // Convert to float and normalize: out = in * (1/255) - 0.5
                 // Note: Using simplified normalization instead of histogram-based
