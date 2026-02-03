@@ -998,7 +998,33 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
         return false;  // Don't update state
     }
 
-    // Mahalanobis distance check (statistical outlier detection)
+    // FAST PATH: Skip expensive matrix operations for small movements
+    // When innovation < 5mm, Mahalanobis check would trivially pass and
+    // simplified update is sufficient. Saves 3x3 matrix inversion per frame.
+    constexpr float FAST_PATH_THRESHOLD = 5.0f;  // mm
+    if (innovation_dist < FAST_PATH_THRESHOLD)
+    {
+        // Direct update toward measurement (high effective Kalman gain)
+        kalman_state_.pos = kalman_state_.pos * 0.2f + measured_pos * 0.8f;
+
+        // Update velocity estimate
+        cv::Vec3f measured_vel = innovation / dt;
+        kalman_state_.vel = measured_vel * 0.3f + kalman_state_.vel * 0.7f;
+
+        // Prevent covariance collapse - add small process noise
+        kalman_state_.pos_cov += cv::Matx33f::eye() * 2.0f;
+        // Clamp to prevent unbounded growth
+        for (int i = 0; i < 3; ++i)
+            kalman_state_.pos_cov(i, i) = std::min(kalman_state_.pos_cov(i, i), 2000.f);
+
+        {
+            QMutexLocker lck(&stats_mtx_);
+            debug_stats_.kalman_velocity = cv::norm(kalman_state_.vel);
+        }
+        return true;
+    }
+
+    // FULL PATH: Mahalanobis distance check for larger movements
     // Measurement noise - assume ~10mm accuracy from network
     cv::Matx33f R = cv::Matx33f::eye() * 100.f;  // Measurement noise covariance
     cv::Matx33f S = kalman_state_.pos_cov + R;   // Innovation covariance
