@@ -1017,7 +1017,6 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // Local variables for batched debug stats update (single mutex lock at end)
     float local_kalman_velocity = 0.f;
     float local_kalman_innovation = 0.f;
-    QString local_rejection_state;
 
     if (!kalman_state_.initialized)
     {
@@ -1067,10 +1066,11 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // REJECT if velocity exceeds physical limit
     if (implied_velocity > max_vel) [[unlikely]]
     {
-        local_rejection_state = QString("Rejected (v=%1)").arg(int(implied_velocity));
+        // Store rejection reason + value, format string in UI thread
         QMutexLocker lck(&stats_mtx_);
         debug_stats_.kalman_innovation = local_kalman_innovation;
-        debug_stats_.state = local_rejection_state;
+        debug_stats_.last_rejection = RejectionReason::VelocityLimit;
+        debug_stats_.rejection_value = implied_velocity;
         return false;  // Don't update state
     }
 
@@ -1097,10 +1097,11 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
             kalman_state_.pos_cov(i, i) = std::min(kalman_state_.pos_cov(i, i), 2000.f);
 
         local_kalman_velocity = cv::norm(kalman_state_.vel);
-        // Batch update
+        // Batch update + clear rejection state
         QMutexLocker lck(&stats_mtx_);
         debug_stats_.kalman_innovation = local_kalman_innovation;
         debug_stats_.kalman_velocity = local_kalman_velocity;
+        debug_stats_.last_rejection = RejectionReason::None;
         return true;
     }
 
@@ -1116,10 +1117,11 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // 5-sigma gate - very permissive, only rejects extreme outliers
     if (mahal_dist > 5.0f) [[unlikely]]
     {
-        local_rejection_state = QString("Rejected (s=%1)").arg(mahal_dist, 0, 'f', 1);
+        // Store rejection reason + value, format string in UI thread
         QMutexLocker lck(&stats_mtx_);
         debug_stats_.kalman_innovation = local_kalman_innovation;
-        debug_stats_.state = local_rejection_state;
+        debug_stats_.last_rejection = RejectionReason::StatisticalOutlier;
+        debug_stats_.rejection_value = mahal_dist;
         return false;
     }
 
@@ -1136,10 +1138,11 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     kalman_state_.pos_cov = (IDENTITY_3x3 - kalman_state_.tmp_K) * kalman_state_.pos_cov;
 
     local_kalman_velocity = cv::norm(kalman_state_.vel);
-    // Batch update: single lock for innovation + velocity
+    // Batch update: single lock for innovation + velocity + clear rejection
     QMutexLocker lck(&stats_mtx_);
     debug_stats_.kalman_innovation = local_kalman_innovation;
     debug_stats_.kalman_velocity = local_kalman_velocity;
+    debug_stats_.last_rejection = RejectionReason::None;
 
     return true;
 }
@@ -1292,8 +1295,26 @@ void NeuralNetDialog::status_poll()
 
         // Update debug panel
         auto dbg = tracker_->debug_stats();
+
+        // Format rejection state in UI thread (moved from tracking hot path)
+        QString state_str = dbg.state;
+        if (dbg.last_rejection != RejectionReason::None)
+        {
+            switch (dbg.last_rejection)
+            {
+            case RejectionReason::VelocityLimit:
+                state_str = QString("Rejected (v=%1)").arg(int(dbg.rejection_value));
+                break;
+            case RejectionReason::StatisticalOutlier:
+                state_str = QString("Rejected (s=%1)").arg(dbg.rejection_value, 0, 'f', 1);
+                break;
+            default:
+                break;
+            }
+        }
+
         QString debugText;
-        debugText += QString("State: %1  [%2]\n").arg(dbg.state).arg(dbg.backend);
+        debugText += QString("State: %1  [%2]\n").arg(state_str).arg(dbg.backend);
         debugText += QString("Localizer: conf=%1  size=%2x%3\n")
             .arg(dbg.localizer_conf, 0, 'f', 2)
             .arg(dbg.localizer_size.width)

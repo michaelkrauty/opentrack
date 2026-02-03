@@ -107,6 +107,9 @@ struct CamIntrinsics
     float fov_h;
 };
 
+// Rejection reason enum - avoids QString formatting in hot path
+enum class RejectionReason { None, VelocityLimit, StatisticalOutlier };
+
 struct DebugStats
 {
     float localizer_conf = 0.f;
@@ -119,6 +122,9 @@ struct DebugStats
     QString backend = "CPU";         // Execution backend: "TensorRT", "CUDA", or "CPU"
     float frame_age_ms = 0.f;        // Time since frame dequeued
     float total_latency_ms = 0.f;    // Dequeue to pose output
+    // Rejection tracking - format string in UI thread, not tracking thread
+    RejectionReason last_rejection = RejectionReason::None;
+    float rejection_value = 0.f;     // Velocity (mm/s) or sigma value
 };
 
 struct KalmanState
