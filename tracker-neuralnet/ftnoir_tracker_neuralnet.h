@@ -94,6 +94,7 @@ struct Settings : opts
     value<bool> internal_filter_enabled{ b, "internal-filter-enabled", true };
     value<bool> kalman_enabled{ b, "kalman-enabled", true };
     value<double> max_velocity{ b, "max-velocity", 3000. };  // mm/s (3 m/s)
+    value<bool> use_gpu{ b, "use-gpu", true };  // Use CUDA GPU acceleration
     Settings();
 };
 
@@ -114,6 +115,7 @@ struct DebugStats
     QString state = "Offline";
     float kalman_velocity = 0.f;     // Current velocity estimate (mm/s)
     float kalman_innovation = 0.f;   // Last measurement residual (mm)
+    bool using_gpu = false;          // Whether CUDA GPU acceleration is active
 };
 
 struct KalmanState
@@ -185,6 +187,7 @@ private:
     static constexpr double RC = .25;
     int num_threads_ = 1;
     bool is_visible_ = true;
+    bool using_gpu_ = false;  // Whether CUDA acceleration is active
 
     QMutex mtx_ = {}; // Protects the pose
     std::optional<QuatPose> last_pose_ = {};

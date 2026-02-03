@@ -510,7 +510,7 @@ Don't roll or change position.</string>
          <item>
           <widget class="QLabel" name="posenetFileDisplay">
            <property name="sizePolicy">
-            <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
+            <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
              <horstretch>0</horstretch>
              <verstretch>0</verstretch>
             </sizepolicy>
@@ -519,6 +519,29 @@ Don't roll or change position.</string>
             <string>&lt;the pose net file&gt;</string>
            </property>
           </widget>
+         </item>
+         <item>
+          <widget class="QCheckBox" name="use_gpu">
+           <property name="toolTip">
+            <string>Use CUDA GPU acceleration for neural network inference. Requires NVIDIA GPU with CUDA support. Falls back to CPU if unavailable. Changes take effect on tracker restart.</string>
+           </property>
+           <property name="text">
+            <string>Use GPU</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <spacer name="horizontalSpacer_gpu">
+           <property name="orientation">
+            <enum>Qt::Orientation::Horizontal</enum>
+           </property>
+           <property name="sizeHint" stdset="0">
+            <size>
+             <width>40</width>
+             <height>20</height>
+            </size>
+           </property>
+          </spacer>
          </item>
         </layout>
        </widget>

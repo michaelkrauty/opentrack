@@ -608,8 +608,31 @@ bool NeuralNetTracker::load_and_initialize_model()
         env_ = Ort::Env{ OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "tracker-neuralnet" };
 
         auto opts = Ort::SessionOptions{};
-        // In older versions of the ONNX-RT there is a warning which says to control number of threads via OpenMP.
-        // However, recently, OpenMP support was removed. Then this setting should work.
+
+        // Try to use CUDA GPU acceleration if enabled
+        using_gpu_ = false;
+        if (settings_.use_gpu)
+        {
+            try
+            {
+                OrtCUDAProviderOptions cuda_opts{};
+                cuda_opts.device_id = 0;
+                opts.AppendExecutionProvider_CUDA(cuda_opts);
+                using_gpu_ = true;
+                qDebug() << "tracker/neuralnet: CUDA GPU acceleration ENABLED";
+            }
+            catch (const Ort::Exception& e)
+            {
+                qDebug() << "tracker/neuralnet: CUDA not available, falling back to CPU:" << e.what();
+                using_gpu_ = false;
+            }
+        }
+        else
+        {
+            qDebug() << "tracker/neuralnet: GPU disabled in settings, using CPU";
+        }
+
+        // CPU thread settings (used as fallback for ops not supported by CUDA, or if GPU disabled)
         opts.SetIntraOpNumThreads(num_threads_);
         opts.SetInterOpNumThreads(1);
         allocator_info_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -618,6 +641,14 @@ bool NeuralNetTracker::load_and_initialize_model()
 
         qDebug() << "Loading pose net " << poseestimator_model_path_enc;
         poseestimator_.emplace(allocator_info_, Ort::Session{ env_, convert(poseestimator_model_path_enc).c_str(), opts });
+
+        if (using_gpu_)
+            qDebug() << "tracker/neuralnet: Models loaded successfully with CUDA";
+        else
+            qDebug() << "tracker/neuralnet: Models loaded successfully with CPU";
+
+        // Update debug stats with GPU status
+        debug_stats_.using_gpu = using_gpu_;
     }
     catch (const Ort::Exception& e)
     {
@@ -977,6 +1008,7 @@ NeuralNetDialog::NeuralNetDialog() : trans_calib_(1, 2)
     tie_setting(settings_.force_fps, ui_.cameraFPS);
     tie_setting(settings_.posenet_file, ui_.posenetFileDisplay);
     tie_setting(settings_.internal_filter_enabled, ui_.internal_filter_enabled);
+    tie_setting(settings_.use_gpu, ui_.use_gpu);
 
     connect(ui_.buttonBox, SIGNAL(accepted()), this, SLOT(doOK()));
     connect(ui_.buttonBox, SIGNAL(rejected()), this, SLOT(doCancel()));
@@ -1037,12 +1069,14 @@ void NeuralNetDialog::register_tracker(ITracker* x)
 {
     tracker_ = static_cast<NeuralNetTracker*>(x);
     ui_.tcalib_button->setEnabled(true);
+    ui_.use_gpu->setEnabled(false);  // Can't change while tracking
 }
 
 void NeuralNetDialog::unregister_tracker()
 {
     tracker_ = nullptr;
     ui_.tcalib_button->setEnabled(false);
+    ui_.use_gpu->setEnabled(true);
 }
 
 bool NeuralNetDialog::embeddable() noexcept
@@ -1071,7 +1105,7 @@ void NeuralNetDialog::status_poll()
         // Update debug panel
         auto dbg = tracker_->debug_stats();
         QString debugText;
-        debugText += QString("State: %1\n").arg(dbg.state);
+        debugText += QString("State: %1  [%2]\n").arg(dbg.state).arg(dbg.using_gpu ? "GPU" : "CPU");
         debugText += QString("Localizer: conf=%1  size=%2x%3\n")
             .arg(dbg.localizer_conf, 0, 'f', 2)
             .arg(dbg.localizer_size.width)
