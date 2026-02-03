@@ -94,7 +94,8 @@ struct Settings : opts
     value<bool> internal_filter_enabled{ b, "internal-filter-enabled", true };
     value<bool> kalman_enabled{ b, "kalman-enabled", true };
     value<double> max_velocity{ b, "max-velocity", 3000. };  // mm/s (3 m/s)
-    value<bool> use_gpu{ b, "use-gpu", true };  // Use CUDA GPU acceleration
+    value<bool> use_gpu{ b, "use-gpu", true };  // Use GPU acceleration (CUDA or TensorRT)
+    value<bool> use_tensorrt{ b, "use-tensorrt", true };  // Prefer TensorRT over CUDA when available
     Settings();
 };
 
@@ -115,7 +116,7 @@ struct DebugStats
     QString state = "Offline";
     float kalman_velocity = 0.f;     // Current velocity estimate (mm/s)
     float kalman_innovation = 0.f;   // Last measurement residual (mm)
-    bool using_gpu = false;          // Whether CUDA GPU acceleration is active
+    QString backend = "CPU";         // Execution backend: "TensorRT", "CUDA", or "CPU"
 };
 
 struct KalmanState

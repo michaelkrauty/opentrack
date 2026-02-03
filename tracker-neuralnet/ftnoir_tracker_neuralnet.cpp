@@ -25,10 +25,12 @@
 #endif
 
 #include <QDebug>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMutexLocker>
+#include <QStandardPaths>
 
 #include <algorithm>
 #include <chrono>
@@ -613,33 +615,74 @@ bool NeuralNetTracker::load_and_initialize_model()
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         qDebug() << "tracker/neuralnet: Graph optimization level: ALL";
 
-        // Try to use CUDA GPU acceleration if enabled
+        // GPU Execution Provider fallback chain: TensorRT -> CUDA -> CPU
+        // Each provider is optional and gracefully falls back to the next
         using_gpu_ = false;
+        QString backend = "CPU";
+
         if (settings_.use_gpu)
         {
-            try
+            // Try TensorRT first (fastest on NVIDIA GPUs)
+            if (settings_.use_tensorrt)
             {
-                OrtCUDAProviderOptions cuda_opts{};
-                cuda_opts.device_id = 0;
-                cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;  // Find optimal convolution algo
-                cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested - tighter memory allocation
-                cuda_opts.do_copy_in_default_stream = 1;  // Overlap copy and compute
-                opts.AppendExecutionProvider_CUDA(cuda_opts);
-                using_gpu_ = true;
-                qDebug() << "tracker/neuralnet: CUDA GPU acceleration ENABLED (exhaustive cudnn search, optimized memory)";
+                try
+                {
+                    // Set up TensorRT engine cache directory
+                    QString cache_dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+                    if (cache_dir.isEmpty())
+                        cache_dir = QDir::tempPath();
+                    cache_dir += "/opentrack-neuralnet-trt";
+                    QDir().mkpath(cache_dir);
+                    std::string cache_path = cache_dir.toStdString();
+
+                    OrtTensorRTProviderOptions trt_opts{};
+                    trt_opts.device_id = 0;
+                    trt_opts.trt_fp16_enable = 1;  // Use FP16 on tensor cores
+                    trt_opts.trt_engine_cache_enable = 1;  // Cache compiled engines
+                    trt_opts.trt_engine_cache_path = cache_path.c_str();
+                    trt_opts.trt_max_workspace_size = 1ULL << 30;  // 1GB workspace
+
+                    opts.AppendExecutionProvider_TensorRT(trt_opts);
+                    using_gpu_ = true;
+                    backend = "TensorRT";
+                    qDebug() << "tracker/neuralnet: TensorRT enabled (FP16, engine cache:" << cache_dir << ")";
+                }
+                catch (const Ort::Exception& e)
+                {
+                    qDebug() << "tracker/neuralnet: TensorRT not available:" << e.what();
+                }
             }
-            catch (const Ort::Exception& e)
+
+            // Fall back to CUDA if TensorRT unavailable or disabled
+            if (!using_gpu_)
             {
-                qDebug() << "tracker/neuralnet: CUDA not available, falling back to CPU:" << e.what();
-                using_gpu_ = false;
+                try
+                {
+                    OrtCUDAProviderOptions cuda_opts{};
+                    cuda_opts.device_id = 0;
+                    cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
+                    cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested
+                    cuda_opts.do_copy_in_default_stream = 1;  // Overlap copy and compute
+                    opts.AppendExecutionProvider_CUDA(cuda_opts);
+                    using_gpu_ = true;
+                    backend = "CUDA";
+                    qDebug() << "tracker/neuralnet: CUDA enabled (exhaustive cudnn search)";
+                }
+                catch (const Ort::Exception& e)
+                {
+                    qDebug() << "tracker/neuralnet: CUDA not available:" << e.what();
+                }
             }
+
+            if (!using_gpu_)
+                qDebug() << "tracker/neuralnet: No GPU providers available, falling back to CPU";
         }
         else
         {
             qDebug() << "tracker/neuralnet: GPU disabled in settings, using CPU";
         }
 
-        // CPU thread settings (used as fallback for ops not supported by CUDA, or if GPU disabled)
+        // CPU thread settings (used as fallback for ops not supported by GPU, or if GPU disabled)
         opts.SetIntraOpNumThreads(num_threads_);
         opts.SetInterOpNumThreads(1);
         allocator_info_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
@@ -649,16 +692,16 @@ bool NeuralNetTracker::load_and_initialize_model()
         qDebug() << "Loading pose net " << poseestimator_model_path_enc;
         poseestimator_.emplace(allocator_info_, Ort::Session{ env_, convert(poseestimator_model_path_enc).c_str(), opts }, using_gpu_);
 
+        // Report final status
         if (using_gpu_) {
             bool io_ok = localizer_->is_using_io_binding() && poseestimator_->is_using_io_binding();
-            qDebug() << "tracker/neuralnet: Models loaded with CUDA,"
-                     << (io_ok ? "IO Binding active" : "implicit copies");
+            qDebug() << "tracker/neuralnet: Models loaded with" << backend
+                     << (io_ok ? ", IO Binding active" : ", implicit copies");
         } else {
-            qDebug() << "tracker/neuralnet: Models loaded successfully with CPU";
+            qDebug() << "tracker/neuralnet: Models loaded with CPU";
         }
 
-        // Update debug stats with GPU status
-        debug_stats_.using_gpu = using_gpu_;
+        debug_stats_.backend = backend;
     }
     catch (const Ort::Exception& e)
     {
@@ -1115,7 +1158,7 @@ void NeuralNetDialog::status_poll()
         // Update debug panel
         auto dbg = tracker_->debug_stats();
         QString debugText;
-        debugText += QString("State: %1  [%2]\n").arg(dbg.state).arg(dbg.using_gpu ? "GPU" : "CPU");
+        debugText += QString("State: %1  [%2]\n").arg(dbg.state).arg(dbg.backend);
         debugText += QString("Localizer: conf=%1  size=%2x%3\n")
             .arg(dbg.localizer_conf, 0, 'f', 2)
             .arg(dbg.localizer_size.width)
