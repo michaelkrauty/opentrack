@@ -570,7 +570,10 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
 
         [[maybe_unused]] auto* p = input_mat_.ptr(0);
         cv::resize(cropped, scaled_frame_, scaled_frame_.size(), 0, 0, cv::INTER_AREA);
-        normalize_brightness(scaled_frame_, input_mat_);
+        // Use simple linear normalization to match GPU path (1/255, -0.5)
+        // This is faster than histogram-based normalize_brightness() and
+        // provides consistent behavior between CPU and GPU preprocessing
+        scaled_frame_.convertTo(input_mat_, CV_32F, 1.0/255.0, -0.5);
         assert(input_mat_.ptr(0) == p);
         assert(!input_mat_.empty() && input_mat_.isContinuous());
 
