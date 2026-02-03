@@ -21,6 +21,10 @@ namespace neuralnet_tracker_ns
 
 float sigmoid(float x)
 {
+    // Fast path: avoid exp() for extreme values where result is ~0 or ~1
+    // sigmoid(-5) ≈ 0.0067, sigmoid(5) ≈ 0.9933
+    if (x < -5.f) return 0.f;
+    if (x > 5.f) return 1.f;
     return 1.f / (1.f + std::exp(-x));
 }
 
