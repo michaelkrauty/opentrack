@@ -323,18 +323,20 @@ bool NeuralNetTracker::detect()
     frames_since_localizer_++;
     bool force_localizer = (frames_since_localizer_ >= 45);  // ~0.5 sec at 90fps
 
-    if (!last_localizer_roi_ || !last_roi_ || iou(*last_localizer_roi_, *last_roi_) < 0.25 || force_localizer)
+    // Local variables for batched debug stats updates (reduces mutex acquisitions)
+    float local_localizer_conf = 0.f;
+    cv::Size local_localizer_size = {0, 0};
+    QString local_state;
+
+    if (force_localizer || !last_localizer_roi_ || !last_roi_ || iou(*last_localizer_roi_, *last_roi_) < 0.25)
     {
         auto [p, rect] = localizer_->run(grayscale_);
         inference_time += localizer_->last_inference_time_millis();
         frames_since_localizer_ = 0;  // Reset counter
 
-        // Update debug stats with localizer results
-        {
-            QMutexLocker lck(&stats_mtx_);
-            debug_stats_.localizer_conf = p;
-            debug_stats_.localizer_size = cv::Size(int(rect.width), int(rect.height));
-        }
+        // Store localizer results locally (batched update later)
+        local_localizer_conf = p;
+        local_localizer_size = cv::Size(int(rect.width), int(rect.height));
 
         // Confidence threshold lowered from 0.5 to 0.01 to allow tracking at greater distances
         if (last_roi_ && iou(rect, *last_roi_) >= 0.25 && p > 0.01)
@@ -399,13 +401,25 @@ bool NeuralNetTracker::detect()
             qDebug() << "TRACKING LOST (localizer): conf=" << p << " (need >0.01)"
                      << " size=" << rect.width << "x" << rect.height << " (need >32x32)";
 
+            local_state = "Lost";
+            // Batch update: localizer stats + state
             {
                 QMutexLocker lck(&stats_mtx_);
-                debug_stats_.state = "Lost";
+                debug_stats_.localizer_conf = local_localizer_conf;
+                debug_stats_.localizer_size = local_localizer_size;
+                debug_stats_.state = local_state;
             }
             last_roi_.reset();
             last_localizer_roi_.reset();
             kalman_state_.initialized = false;
+            return false;
+        }
+
+        // Batch update localizer stats after successful localizer run
+        {
+            QMutexLocker lck(&stats_mtx_);
+            debug_stats_.localizer_conf = local_localizer_conf;
+            debug_stats_.localizer_size = local_localizer_size;
         }
     }
 
@@ -425,7 +439,7 @@ bool NeuralNetTracker::detect()
 
     // SANITY CHECK: If ROI has shrunk below minimum size, reset tracking
     // This catches cases where we're tracking garbage that shrinks to nothing
-    if (last_roi_->width < 32 || last_roi_->height < 32)
+    if (last_roi_->width < 32 || last_roi_->height < 32) [[unlikely]]
     {
         qDebug() << "TRACKING RESET: ROI too small" << last_roi_->width << "x" << last_roi_->height
                  << "(need 32x32) - forcing re-search";
@@ -443,7 +457,7 @@ bool NeuralNetTracker::detect()
     auto face = poseestimator_->run(grayscale_, *last_roi_, settings_.show_network_input);
     inference_time += poseestimator_->last_inference_time_millis();
 
-    if (!face)
+    if (!face) [[unlikely]]
     {
         qDebug() << "TRACKING LOST (pose estimator): failed on ROI"
                  << last_roi_->x << "," << last_roi_->y << " " << last_roi_->width << "x" << last_roi_->height;
@@ -468,7 +482,7 @@ bool NeuralNetTracker::detect()
     // This prevents localizer from re-triggering when its original box was too large.
     last_localizer_roi_ = *last_roi_;
 
-    // Update debug stats with successful tracking info
+    // Batch update: tracking success stats (single lock for all updates)
     {
         QMutexLocker lck(&stats_mtx_);
         debug_stats_.state = "Tracking";
