@@ -313,15 +313,14 @@ bool NeuralNetTracker::detect()
 
     // PERIODIC RE-CHECK: Force localizer to run every N frames to find better targets
     // This allows re-acquisition when user re-enters frame from different position
-    static int frames_since_localizer = 0;
-    frames_since_localizer++;
-    bool force_localizer = (frames_since_localizer >= 45);  // ~0.5 sec at 90fps
+    frames_since_localizer_++;
+    bool force_localizer = (frames_since_localizer_ >= 45);  // ~0.5 sec at 90fps
 
     if (!last_localizer_roi_ || !last_roi_ || iou(*last_localizer_roi_, *last_roi_) < 0.25 || force_localizer)
     {
         auto [p, rect] = localizer_->run(grayscale_);
         inference_time += localizer_->last_inference_time_millis();
-        frames_since_localizer = 0;  // Reset counter
+        frames_since_localizer_ = 0;  // Reset counter
 
         // Update debug stats with localizer results
         {
@@ -1013,7 +1012,8 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
 
         // Prevent covariance collapse - add small process noise
         kalman_state_.pos_cov += cv::Matx33f::eye() * 2.0f;
-        // Clamp to prevent unbounded growth
+        // Clamp diagonal to prevent unbounded growth.
+        // Off-diagonal elements stay zero: all noise/updates use identity matrices.
         for (int i = 0; i < 3; ++i)
             kalman_state_.pos_cov(i, i) = std::min(kalman_state_.pos_cov(i, i), 2000.f);
 

@@ -189,6 +189,7 @@ private:
     int num_threads_ = 1;
     bool is_visible_ = true;
     bool using_gpu_ = false;  // Whether CUDA acceleration is active
+    int frames_since_localizer_ = 0;  // Counter for periodic localizer re-check
 
     QMutex mtx_ = {}; // Protects the pose
     std::optional<QuatPose> last_pose_ = {};
