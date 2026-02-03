@@ -18,8 +18,14 @@
 namespace neuralnet_tracker_ns
 {
 
-// Generally useful sigmoid function
-float sigmoid(float x);
+// Inline sigmoid function - avoids function call overhead (~180 calls/sec)
+// Fast path for extreme values avoids exp() computation
+inline float sigmoid(float x)
+{
+    if (x < -5.f) [[unlikely]] return 0.f;
+    if (x > 5.f) [[unlikely]] return 1.f;
+    return 1.f / (1.f + std::exp(-x));
+}
 
 class Localizer
 {
