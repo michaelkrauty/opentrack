@@ -702,7 +702,7 @@ bool NeuralNetTracker::load_and_initialize_model()
                     std::vector<const char*> values = {
                         "0",           // device_id
                         "EXHAUSTIVE",  // cudnn_conv_algo_search
-                        "kSameAsRequested",  // arena_extend_strategy
+                        "kNextPowerOfTwo",  // arena_extend_strategy: reduces fragmentation vs kSameAsRequested
                         "1",           // do_copy_in_default_stream
                         "1"            // enable_cuda_graph
                     };
