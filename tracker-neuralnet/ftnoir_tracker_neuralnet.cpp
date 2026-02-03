@@ -60,6 +60,9 @@ using vec2 = vec<2>;
 using vec3 = vec<3>;
 using mat33 = mat<3, 3>;
 
+// Pre-computed identity matrix to avoid repeated construction in Kalman filter
+static const mat33 IDENTITY_3x3 = mat33::eye();
+
 #if _MSC_VER
 std::wstring convert(const QString& s)
 {
@@ -991,8 +994,8 @@ void NeuralNetTracker::kalman_predict(float dt)
     float q_pos = 100.f * dt;   // Position process noise (mm²)
     float q_vel = 500.f * dt;   // Velocity process noise (allows acceleration)
 
-    kalman_state_.pos_cov += kalman_state_.vel_cov * dt * dt + cv::Matx33f::eye() * q_pos;
-    kalman_state_.vel_cov += cv::Matx33f::eye() * q_vel;
+    kalman_state_.pos_cov += kalman_state_.vel_cov * dt * dt + IDENTITY_3x3 * q_pos;
+    kalman_state_.vel_cov += IDENTITY_3x3 * q_vel;
 }
 
 bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos, float dt, float confidence)
@@ -1002,8 +1005,8 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
         // First measurement - initialize state
         kalman_state_.pos = measured_pos;
         kalman_state_.vel = cv::Vec3f(0, 0, 0);
-        kalman_state_.pos_cov = cv::Matx33f::eye() * 1000.f;
-        kalman_state_.vel_cov = cv::Matx33f::eye() * 500.f;
+        kalman_state_.pos_cov = IDENTITY_3x3 * 1000.f;
+        kalman_state_.vel_cov = IDENTITY_3x3 * 500.f;
         kalman_state_.initialized = true;
 
         QMutexLocker lck(&stats_mtx_);
@@ -1034,8 +1037,8 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
                  << " implied_vel=" << int(implied_velocity);
         kalman_state_.pos = measured_pos;
         kalman_state_.vel = cv::Vec3f(0, 0, 0);
-        kalman_state_.pos_cov = cv::Matx33f::eye() * 1000.f;
-        kalman_state_.vel_cov = cv::Matx33f::eye() * 500.f;
+        kalman_state_.pos_cov = IDENTITY_3x3 * 1000.f;
+        kalman_state_.vel_cov = IDENTITY_3x3 * 500.f;
         return true;
     }
 
@@ -1062,7 +1065,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
         kalman_state_.vel = measured_vel * 0.3f + kalman_state_.vel * 0.7f;
 
         // Prevent covariance collapse - add small process noise
-        kalman_state_.pos_cov += cv::Matx33f::eye() * 2.0f;
+        kalman_state_.pos_cov += IDENTITY_3x3 * 2.0f;
         // Clamp diagonal to prevent unbounded growth.
         // Off-diagonal elements stay zero: all noise/updates use identity matrices.
         for (int i = 0; i < 3; ++i)
@@ -1077,7 +1080,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
 
     // FULL PATH: Mahalanobis distance check for larger movements
     // Measurement noise - assume ~10mm accuracy from network
-    cv::Matx33f R = cv::Matx33f::eye() * 100.f;  // Measurement noise covariance
+    cv::Matx33f R = IDENTITY_3x3 * 100.f;  // Measurement noise covariance
     cv::Matx33f S = kalman_state_.pos_cov + R;   // Innovation covariance
     cv::Matx33f S_inv = S.inv();
     cv::Vec3f S_inv_innov = S_inv * innovation;
@@ -1102,7 +1105,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     kalman_state_.vel = measured_vel * 0.3f + kalman_state_.vel * 0.7f;
 
     // Update covariance: P = (I - K) * P
-    kalman_state_.pos_cov = (cv::Matx33f::eye() - K) * kalman_state_.pos_cov;
+    kalman_state_.pos_cov = (IDENTITY_3x3 - K) * kalman_state_.pos_cov;
 
     // Update debug stats with velocity
     {
