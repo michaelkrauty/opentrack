@@ -12,6 +12,17 @@ find_package(OpenMP QUIET) # Used to control number of onnx threads.
 find_package(ONNXRuntime QUIET)
 find_package(CUDAToolkit QUIET)
 
+# Check for OpenCV CUDA modules (optional - enables GPU preprocessing)
+# These are available when OpenCV is built with -DWITH_CUDA=ON
+set(OPENCV_CUDA_MODULES_FOUND FALSE)
+if(OpenCV_FOUND)
+    find_package(OpenCV QUIET COMPONENTS cudawarping cudaimgproc cudaarithm)
+    if(TARGET opencv_cudawarping AND TARGET opencv_cudaimgproc AND TARGET opencv_cudaarithm)
+        set(OPENCV_CUDA_MODULES_FOUND TRUE)
+        message(STATUS "OpenCV CUDA modules found - GPU preprocessing available")
+    endif()
+endif()
+
 if(OpenCV_FOUND AND ONNXRuntime_FOUND AND OpenMP_FOUND)
     if(MSVC)
         add_compile_options(-EHsc)
@@ -44,6 +55,17 @@ if(OpenCV_FOUND AND ONNXRuntime_FOUND AND OpenMP_FOUND)
     if(CUDAToolkit_FOUND)
         target_compile_definitions(${self} PRIVATE HAVE_CUDA_TOOLKIT)
         target_link_libraries(${self} PRIVATE CUDA::cudart)
+    endif()
+
+    # OpenCV CUDA modules for GPU preprocessing (optional)
+    if(OPENCV_CUDA_MODULES_FOUND)
+        target_compile_definitions(${self} PRIVATE HAVE_OPENCV_CUDA)
+        target_link_libraries(${self} PRIVATE
+            opencv_cudawarping
+            opencv_cudaimgproc
+            opencv_cudaarithm
+        )
+        message(STATUS "tracker-neuralnet: GPU preprocessing enabled")
     endif()
 
     install(

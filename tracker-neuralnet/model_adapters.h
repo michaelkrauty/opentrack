@@ -9,6 +9,12 @@
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/core.hpp>
 
+#ifdef HAVE_OPENCV_CUDA
+#include <opencv2/cudawarping.hpp>
+#include <opencv2/cudaimgproc.hpp>
+#include <opencv2/cudaarithm.hpp>
+#endif
+
 namespace neuralnet_tracker_ns
 {
 
@@ -28,6 +34,13 @@ public:
 
     double last_inference_time_millis() const;
     bool is_using_io_binding() const { return use_io_binding_; }
+    bool is_using_gpu_preprocessing() const {
+#ifdef HAVE_OPENCV_CUDA
+        return use_gpu_preprocessing_;
+#else
+        return false;
+#endif
+    }
 
 private:
     inline static constexpr int INPUT_IMG_WIDTH = 288;
@@ -50,6 +63,15 @@ private:
     // Pinned memory for faster H2D/D2H transfers
     float* pinned_input_ = nullptr;
     float* pinned_output_ = nullptr;
+
+#ifdef HAVE_OPENCV_CUDA
+    // GPU preprocessing buffers
+    bool use_gpu_preprocessing_ = false;
+    cv::cuda::GpuMat gpu_frame_;      // Uploaded input frame (u8)
+    cv::cuda::GpuMat gpu_scaled_;     // Resized frame (u8, 288×224)
+    cv::cuda::GpuMat gpu_float_;      // Normalized float (f32, 288×224)
+    cv::cuda::Stream cuda_stream_;    // Async operations stream
+#endif
 };
 
 class PoseEstimator
@@ -79,6 +101,13 @@ public:
     double last_inference_time_millis() const;
     bool has_uncertainty() const { return has_uncertainty_; }
     bool is_using_io_binding() const { return use_io_binding_; }
+    bool is_using_gpu_preprocessing() const {
+#ifdef HAVE_OPENCV_CUDA
+        return use_gpu_preprocessing_;
+#else
+        return false;
+#endif
+    }
 
 private:
     std::string get_network_input_name(size_t i) const;
@@ -114,6 +143,15 @@ private:
     Ort::Value gpu_input_{nullptr};
     // Pinned memory for faster H2D transfers
     float* pinned_input_ = nullptr;
+
+#ifdef HAVE_OPENCV_CUDA
+    // GPU preprocessing buffers
+    bool use_gpu_preprocessing_ = false;
+    cv::cuda::GpuMat gpu_frame_;      // Uploaded input frame (u8)
+    cv::cuda::GpuMat gpu_scaled_;     // Resized frame (u8, model size)
+    cv::cuda::GpuMat gpu_float_;      // Normalized float (f32, model size)
+    cv::cuda::Stream cuda_stream_;    // Async operations stream
+#endif
 };
 
 // Finds the intensity where x percent of pixels have less intensity than that.

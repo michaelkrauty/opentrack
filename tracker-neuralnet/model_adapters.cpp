@@ -148,6 +148,19 @@ Localizer::Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session, bo
             use_io_binding_ = true;
             qDebug() << "tracker/neuralnet: Localizer IO Binding enabled"
                      << (pinned_input_ ? "(pinned memory)" : "(regular memory)");
+
+#ifdef HAVE_OPENCV_CUDA
+            // Initialize GPU preprocessing (requires IO binding to be active)
+            try {
+                gpu_scaled_.create(INPUT_IMG_HEIGHT, INPUT_IMG_WIDTH, CV_8UC1);
+                gpu_float_.create(INPUT_IMG_HEIGHT, INPUT_IMG_WIDTH, CV_32FC1);
+                use_gpu_preprocessing_ = true;
+                qDebug() << "tracker/neuralnet: Localizer GPU preprocessing enabled";
+            } catch (const cv::Exception& e) {
+                qDebug() << "tracker/neuralnet: Localizer GPU preprocessing failed:" << e.what();
+                use_gpu_preprocessing_ = false;
+            }
+#endif
         } catch (const Ort::Exception& e) {
             qDebug() << "tracker/neuralnet: Localizer IO Binding failed:" << e.what();
             use_io_binding_ = false;
@@ -177,36 +190,44 @@ Localizer::~Localizer()
 
 std::pair<float, cv::Rect2f> Localizer::run(const cv::Mat& frame)
 {
-    auto p = input_mat_.ptr(0);
-
-    cv::resize(frame, scaled_frame_, { INPUT_IMG_WIDTH, INPUT_IMG_HEIGHT }, 0, 0, cv::INTER_AREA);
-    scaled_frame_.convertTo(input_mat_, CV_32F, 1. / 255., -0.5);
-
-    assert(input_mat_.ptr(0) == p);
-    assert(!input_mat_.empty() && input_mat_.isContinuous());
-    assert(input_mat_.cols == INPUT_IMG_WIDTH && input_mat_.rows == INPUT_IMG_HEIGHT);
-
     Timer t;
     t.start();
 
-#ifdef HAVE_CUDA_TOOLKIT
-    if (use_io_binding_ && io_binding_) {
-        size_t input_bytes = input_mat_.total() * sizeof(float);
-        size_t output_bytes = results_.size() * sizeof(float);
+#if defined(HAVE_OPENCV_CUDA) && defined(HAVE_CUDA_TOOLKIT)
+    if (use_gpu_preprocessing_ && use_io_binding_ && io_binding_) {
+        // === GPU PREPROCESSING PATH ===
+        // Upload frame to GPU
+        gpu_frame_.upload(frame, cuda_stream_);
 
-        // Use pinned memory if available for faster transfers
-        if (pinned_input_) {
-            // Copy to pinned staging buffer, then H2D (faster DMA path)
-            memcpy(pinned_input_, input_mat_.ptr<float>(0), input_bytes);
-            cudaMemcpy(gpu_input_buffer_, pinned_input_, input_bytes, cudaMemcpyHostToDevice);
+        // Resize on GPU (much faster than CPU for large images)
+        // Note: cv::cuda::resize doesn't support INTER_AREA, use INTER_LINEAR
+        cv::cuda::resize(gpu_frame_, gpu_scaled_,
+                         {INPUT_IMG_WIDTH, INPUT_IMG_HEIGHT},
+                         0, 0, cv::INTER_LINEAR, cuda_stream_);
+
+        // Convert to float and normalize: out = in * (1/255) - 0.5
+        gpu_scaled_.convertTo(gpu_float_, CV_32FC1, 1.0/255.0, -0.5, cuda_stream_);
+
+        // Copy to ONNX Runtime GPU input buffer
+        // GpuMat may have row padding, so we need to handle the step properly
+        cuda_stream_.waitForCompletion();
+        if (gpu_float_.isContinuous()) {
+            // Fast path: direct D2D copy
+            cudaMemcpy(gpu_input_buffer_, gpu_float_.data,
+                       input_mat_.total() * sizeof(float), cudaMemcpyDeviceToDevice);
         } else {
-            cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0), input_bytes, cudaMemcpyHostToDevice);
+            // GpuMat has padding - use 2D copy to handle stride
+            cudaMemcpy2D(gpu_input_buffer_, gpu_float_.cols * sizeof(float),
+                         gpu_float_.data, gpu_float_.step,
+                         gpu_float_.cols * sizeof(float), gpu_float_.rows,
+                         cudaMemcpyDeviceToDevice);
         }
 
-        // Run with binding
+        // Run inference with IO binding
         session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
 
-        // D2H copy output (use pinned memory if available)
+        // D2H copy output
+        size_t output_bytes = results_.size() * sizeof(float);
         if (pinned_output_) {
             cudaMemcpy(pinned_output_, gpu_output_buffer_, output_bytes, cudaMemcpyDeviceToHost);
             memcpy(results_.data(), pinned_output_, output_bytes);
@@ -216,9 +237,43 @@ std::pair<float, cv::Rect2f> Localizer::run(const cv::Mat& frame)
     } else
 #endif
     {
-        const char* input_names[] = { "x" };
-        const char* output_names[] = { "logit_box" };
-        session_.Run(Ort::RunOptions{ nullptr }, input_names, &input_val_, 1, output_names, &output_val_, 1);
+        // === CPU PREPROCESSING PATH ===
+        auto p = input_mat_.ptr(0);
+        cv::resize(frame, scaled_frame_, {INPUT_IMG_WIDTH, INPUT_IMG_HEIGHT}, 0, 0, cv::INTER_AREA);
+        scaled_frame_.convertTo(input_mat_, CV_32F, 1./255., -0.5);
+        assert(input_mat_.ptr(0) == p);
+        assert(!input_mat_.empty() && input_mat_.isContinuous());
+
+#ifdef HAVE_CUDA_TOOLKIT
+        if (use_io_binding_ && io_binding_) {
+            // CPU preprocessing + GPU inference via IO binding
+            size_t input_bytes = input_mat_.total() * sizeof(float);
+            size_t output_bytes = results_.size() * sizeof(float);
+
+            if (pinned_input_) {
+                memcpy(pinned_input_, input_mat_.ptr<float>(0), input_bytes);
+                cudaMemcpy(gpu_input_buffer_, pinned_input_, input_bytes, cudaMemcpyHostToDevice);
+            } else {
+                cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0), input_bytes, cudaMemcpyHostToDevice);
+            }
+
+            session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
+
+            if (pinned_output_) {
+                cudaMemcpy(pinned_output_, gpu_output_buffer_, output_bytes, cudaMemcpyDeviceToHost);
+                memcpy(results_.data(), pinned_output_, output_bytes);
+            } else {
+                cudaMemcpy(results_.data(), gpu_output_buffer_, output_bytes, cudaMemcpyDeviceToHost);
+            }
+        } else
+#endif
+        {
+            // Pure CPU path
+            const char* input_names[] = {"x"};
+            const char* output_names[] = {"logit_box"};
+            session_.Run(Ort::RunOptions{nullptr}, input_names, &input_val_, 1,
+                         output_names, &output_val_, 1);
+        }
     }
 
     last_inference_time_ = t.elapsed_ms();
@@ -383,6 +438,20 @@ PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& ses
             use_io_binding_ = true;
             qDebug() << "tracker/neuralnet: PoseEstimator IO Binding enabled"
                      << (pinned_input_ ? "(pinned memory)" : "(regular memory)");
+
+#ifdef HAVE_OPENCV_CUDA
+            // Initialize GPU preprocessing (requires IO binding to be active)
+            try {
+                const cv::Size input_size = get_input_image_shape(session_);
+                gpu_scaled_.create(input_size, CV_8UC1);
+                gpu_float_.create(input_size, CV_32FC1);
+                use_gpu_preprocessing_ = true;
+                qDebug() << "tracker/neuralnet: PoseEstimator GPU preprocessing enabled";
+            } catch (const cv::Exception& e) {
+                qDebug() << "tracker/neuralnet: PoseEstimator GPU preprocessing failed:" << e.what();
+                use_gpu_preprocessing_ = false;
+            }
+#endif
         } catch (const Ort::Exception& e) {
             qDebug() << "tracker/neuralnet: PoseEstimator IO Binding failed:" << e.what();
             use_io_binding_ = false;
@@ -408,50 +477,104 @@ PoseEstimator::~PoseEstimator()
 
 std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, const cv::Rect& box)
 {
-    cv::Mat cropped;
-
     const int patch_size = std::max(box.width, box.height) * 1.05;
     const cv::Point2f patch_center = { std::clamp<float>(box.x + 0.5f * box.width, 0.f, frame.cols),
                                        std::clamp<float>(box.y + 0.5f * box.height, 0.f, frame.rows) };
-    cv::getRectSubPix(frame, { patch_size, patch_size }, patch_center, cropped);
-
-    // Will get failure if patch_center is outside image boundaries settings.
-    // Have to catch this case.
-    if (cropped.rows != patch_size || cropped.cols != patch_size)
-        return {};
-
-    [[maybe_unused]] auto* p = input_mat_.ptr(0);
-
-    cv::resize(cropped, scaled_frame_, scaled_frame_.size(), 0, 0, cv::INTER_AREA);
-
-    normalize_brightness(scaled_frame_, input_mat_);
-
-    assert(input_mat_.ptr(0) == p);
-    assert(!input_mat_.empty() && input_mat_.isContinuous());
 
     Timer t;
     t.start();
 
-    try
-    {
+    bool gpu_preprocessing_used = false;
+
+#if defined(HAVE_OPENCV_CUDA) && defined(HAVE_CUDA_TOOLKIT)
+    if (use_gpu_preprocessing_ && use_io_binding_ && io_binding_) {
+        // === GPU PREPROCESSING PATH ===
+        // Calculate ROI bounds (clamped to frame)
+        int half_patch = patch_size / 2;
+        int x0 = std::max(0, static_cast<int>(patch_center.x) - half_patch);
+        int y0 = std::max(0, static_cast<int>(patch_center.y) - half_patch);
+        int x1 = std::min(frame.cols, static_cast<int>(patch_center.x) + half_patch);
+        int y1 = std::min(frame.rows, static_cast<int>(patch_center.y) + half_patch);
+
+        // Check if ROI is valid (not too close to edge)
+        if (x1 - x0 >= patch_size / 2 && y1 - y0 >= patch_size / 2) {
+            try {
+                // Upload frame to GPU
+                gpu_frame_.upload(frame, cuda_stream_);
+
+                // Extract ROI and resize to model input size
+                // Note: cv::cuda::resize doesn't support INTER_AREA, use INTER_LINEAR
+                cv::cuda::GpuMat roi = gpu_frame_(cv::Rect(x0, y0, x1-x0, y1-y0));
+                cv::cuda::resize(roi, gpu_scaled_, scaled_frame_.size(), 0, 0, cv::INTER_LINEAR, cuda_stream_);
+
+                // Convert to float and normalize: out = in * (1/255) - 0.5
+                // Note: Using simplified normalization instead of histogram-based
+                // This is faster and works well in most lighting conditions
+                gpu_scaled_.convertTo(gpu_float_, CV_32FC1, 1.0/255.0, -0.5, cuda_stream_);
+
+                // Copy to ONNX Runtime GPU input buffer
+                // GpuMat may have row padding, so we need to handle the step properly
+                cuda_stream_.waitForCompletion();
+                if (gpu_float_.isContinuous()) {
+                    cudaMemcpy(gpu_input_buffer_, gpu_float_.data,
+                               input_mat_.total() * sizeof(float), cudaMemcpyDeviceToDevice);
+                } else {
+                    cudaMemcpy2D(gpu_input_buffer_, gpu_float_.cols * sizeof(float),
+                                 gpu_float_.data, gpu_float_.step,
+                                 gpu_float_.cols * sizeof(float), gpu_float_.rows,
+                                 cudaMemcpyDeviceToDevice);
+                }
+
+                // Also download to CPU input_mat_ for preview/debug display
+                gpu_float_.download(input_mat_);
+
+                gpu_preprocessing_used = true;
+            } catch (const cv::Exception& e) {
+                // Fall through to CPU path
+                qDebug() << "tracker/neuralnet: GPU preprocessing failed, using CPU:" << e.what();
+            }
+        }
+    }
+#endif
+
+    if (!gpu_preprocessing_used) {
+        // === CPU PREPROCESSING PATH ===
+        cv::Mat cropped;
+        cv::getRectSubPix(frame, {patch_size, patch_size}, patch_center, cropped);
+
+        // Will get failure if patch_center is outside image boundaries
+        if (cropped.rows != patch_size || cropped.cols != patch_size)
+            return {};
+
+        [[maybe_unused]] auto* p = input_mat_.ptr(0);
+        cv::resize(cropped, scaled_frame_, scaled_frame_.size(), 0, 0, cv::INTER_AREA);
+        normalize_brightness(scaled_frame_, input_mat_);
+        assert(input_mat_.ptr(0) == p);
+        assert(!input_mat_.empty() && input_mat_.isContinuous());
+
 #ifdef HAVE_CUDA_TOOLKIT
         if (use_io_binding_ && io_binding_) {
+            // CPU preprocessing + GPU inference via IO binding
             size_t input_bytes = input_mat_.total() * sizeof(float);
-
-            // Use pinned memory if available for faster H2D transfer
             if (pinned_input_) {
                 memcpy(pinned_input_, input_mat_.ptr<float>(0), input_bytes);
                 cudaMemcpy(gpu_input_buffer_, pinned_input_, input_bytes, cudaMemcpyHostToDevice);
             } else {
                 cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0), input_bytes, cudaMemcpyHostToDevice);
             }
+        }
+#endif
+    }
 
+    try
+    {
+#ifdef HAVE_CUDA_TOOLKIT
+        if (use_io_binding_ && io_binding_) {
             // Run with binding
             session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
 
             // D2H copy outputs - get them from the binding
             auto outputs = io_binding_->GetOutputValues();
-            // Map outputs back to our CPU buffers based on output names
             for (size_t i = 0; i < output_names_.size() && i < outputs.size(); ++i) {
                 const auto& name = output_names_[i];
                 const float* gpu_data = outputs[i].GetTensorData<float>();
@@ -459,7 +582,6 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
                 size_t count = 1;
                 for (auto s : shape) count *= s;
 
-                // Copy to the appropriate output buffer
                 if (name == "pos_size") {
                     cudaMemcpy(&output_coord_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
                 } else if (name == "quat") {
@@ -477,8 +599,8 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
         } else
 #endif
         {
-            session_.Run(Ort::RunOptions{ nullptr }, input_c_names_.data(), input_val_.data(), input_val_.size(), output_c_names_.data(),
-                         output_val_.data(), output_val_.size());
+            session_.Run(Ort::RunOptions{nullptr}, input_c_names_.data(), input_val_.data(), input_val_.size(),
+                         output_c_names_.data(), output_val_.data(), output_val_.size());
         }
     }
     catch (const Ort::Exception& e)

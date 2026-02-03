@@ -713,8 +713,17 @@ bool NeuralNetTracker::load_and_initialize_model()
         // Report final status
         if (using_gpu_) {
             bool io_ok = localizer_->is_using_io_binding() && poseestimator_->is_using_io_binding();
-            qDebug() << "tracker/neuralnet: Models loaded with" << backend
-                     << (io_ok ? ", IO Binding active" : ", implicit copies");
+            bool preproc_ok = localizer_->is_using_gpu_preprocessing() && poseestimator_->is_using_gpu_preprocessing();
+
+            QString features;
+            if (io_ok && preproc_ok)
+                features = "IO Binding + GPU preprocessing";
+            else if (io_ok)
+                features = "IO Binding";
+            else
+                features = "implicit copies";
+
+            qDebug() << "tracker/neuralnet: Models loaded with" << backend << "," << features;
         } else {
             qDebug() << "tracker/neuralnet: Models loaded with CPU";
         }
