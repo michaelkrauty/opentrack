@@ -1037,18 +1037,18 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // Innovation (measurement residual)
     cv::Vec3f innovation = measured_pos - kalman_state_.pos;
     float innovation_dist_sq = innovation.dot(innovation);
-    float innovation_dist = std::sqrt(innovation_dist_sq);
-    local_kalman_innovation = innovation_dist;
 
-    // Velocity implied by this measurement
-    float implied_velocity = innovation_dist / dt;
+    // Use squared comparison for velocity check to avoid sqrt in hot path
+    // implied_velocity > max_vel is equivalent to innovation_dist_sq > (max_vel * dt)^2
+    float max_vel = settings_.max_velocity;
+    float max_dist_sq = (max_vel * dt) * (max_vel * dt);
 
     // HIGH CONFIDENCE OVERRIDE: If detector is very confident (>=0.7),
     // trust it even if position seems "impossible". This handles the case
     // where a real face appears in front of a background object we were tracking.
-    float max_vel = settings_.max_velocity;
-    if (implied_velocity > max_vel && confidence >= 0.7f)
+    if (innovation_dist_sq > max_dist_sq && confidence >= 0.7f)
     {
+        float implied_velocity = std::sqrt(innovation_dist_sq) / dt;  // Only compute for debug
         qDebug() << "KALMAN RESET: high-conf override, conf=" << confidence
                  << " implied_vel=" << int(implied_velocity);
         kalman_state_.pos = measured_pos;
@@ -1058,21 +1058,27 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
 
         // Batch update
         QMutexLocker lck(&stats_mtx_);
-        debug_stats_.kalman_innovation = local_kalman_innovation;
+        debug_stats_.kalman_innovation = std::sqrt(innovation_dist_sq);
         debug_stats_.kalman_velocity = 0.f;
         return true;
     }
 
     // REJECT if velocity exceeds physical limit
-    if (implied_velocity > max_vel) [[unlikely]]
+    if (innovation_dist_sq > max_dist_sq) [[unlikely]]
     {
+        float innovation_dist = std::sqrt(innovation_dist_sq);  // Only compute for debug
+        float implied_velocity = innovation_dist / dt;
         // Store rejection reason + value, format string in UI thread
         QMutexLocker lck(&stats_mtx_);
-        debug_stats_.kalman_innovation = local_kalman_innovation;
+        debug_stats_.kalman_innovation = innovation_dist;
         debug_stats_.last_rejection = RejectionReason::VelocityLimit;
         debug_stats_.rejection_value = implied_velocity;
         return false;  // Don't update state
     }
+
+    // Compute sqrt only after passing velocity checks (common path)
+    float innovation_dist = std::sqrt(innovation_dist_sq);
+    local_kalman_innovation = innovation_dist;
 
     // FAST PATH: Skip expensive matrix operations for small movements
     // When innovation < 5mm, Mahalanobis check would trivially pass and
