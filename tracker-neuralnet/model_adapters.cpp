@@ -475,7 +475,7 @@ PoseEstimator::~PoseEstimator()
 #endif
 }
 
-std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, const cv::Rect& box)
+std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, const cv::Rect& box, [[maybe_unused]] bool need_debug_output)
 {
     const int patch_size = std::max(box.width, box.height) * 1.05;
     const cv::Point2f patch_center = { std::clamp<float>(box.x + 0.5f * box.width, 0.f, frame.cols),
@@ -525,8 +525,10 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
                                  cudaMemcpyDeviceToDevice);
                 }
 
-                // Also download to CPU input_mat_ for preview/debug display
-                gpu_float_.download(input_mat_);
+                // Download to CPU only if preview/debug display is needed
+                if (need_debug_output) {
+                    gpu_float_.download(input_mat_);
+                }
 
                 gpu_preprocessing_used = true;
             } catch (const cv::Exception& e) {

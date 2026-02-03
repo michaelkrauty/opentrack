@@ -94,8 +94,11 @@ public:
      *
      * Coordinates are defined wrt. the image space of the input `frame`.
      * X goes right, Z (depth) into the image, Y points down (like pixel coordinates values increase from top to bottom)
+     *
+     * @param need_debug_output If true, populates input_mat_ for last_network_input() preview.
+     *                          Set to false to skip GPU→CPU download when preview not needed.
      */
-    std::optional<Face> run(const cv::Mat& frame, const cv::Rect& box);
+    std::optional<Face> run(const cv::Mat& frame, const cv::Rect& box, bool need_debug_output = false);
     // Returns an image compatible with the 'frame' image for displaying.
     cv::Mat last_network_input() const;
     double last_inference_time_millis() const;

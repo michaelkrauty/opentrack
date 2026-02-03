@@ -434,7 +434,7 @@ bool NeuralNetTracker::detect()
         return false;
     }
 
-    auto face = poseestimator_->run(grayscale_, *last_roi_);
+    auto face = poseestimator_->run(grayscale_, *last_roi_, settings_.show_network_input);
     inference_time += poseestimator_->last_inference_time_millis();
 
     if (!face)
