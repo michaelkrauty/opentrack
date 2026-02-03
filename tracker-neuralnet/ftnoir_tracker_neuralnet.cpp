@@ -621,7 +621,11 @@ bool NeuralNetTracker::load_and_initialize_model()
         // by reusing memory patterns across repeated inference calls
         opts.EnableMemPattern();
 
-        qDebug() << "tracker/neuralnet: Graph optimization level: ALL, MemPattern enabled";
+        // Use sequential execution mode - the models are small and the overhead of
+        // parallel execution coordinator isn't worth it for single-input inference
+        opts.SetExecutionMode(ORT_SEQUENTIAL);
+
+        qDebug() << "tracker/neuralnet: Graph optimization level: ALL, MemPattern enabled, Sequential mode";
 
         // GPU Execution Provider fallback chain: TensorRT -> CUDA -> CPU
         // Each provider is optional and gracefully falls back to the next
