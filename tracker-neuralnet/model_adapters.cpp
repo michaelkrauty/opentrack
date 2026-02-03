@@ -6,6 +6,10 @@
 #include <opencv2/core/quaternion.hpp>
 #include <opencv2/imgproc.hpp>
 
+#ifdef HAVE_CUDA_TOOLKIT
+#include <cuda_runtime.h>
+#endif
+
 #include <QDebug>
 
 namespace neuralnet_tracker_ns
@@ -95,7 +99,7 @@ void normalize_brightness(const cv::Mat& frame, cv::Mat& out)
     frame.convertTo(out, CV_32F, alpha, beta);
 }
 
-Localizer::Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session)
+Localizer::Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session, bool use_gpu)
     : session_{ std::move(session) }, scaled_frame_(INPUT_IMG_HEIGHT, INPUT_IMG_WIDTH, CV_8U), input_mat_(INPUT_IMG_HEIGHT, INPUT_IMG_WIDTH, CV_32F)
 {
     // Only works when input_mat does not reallocated memory ...which it should not.
@@ -106,6 +110,55 @@ Localizer::Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session)
 
     const std::int64_t output_shape[2] = { 1, 5 };
     output_val_ = Ort::Value::CreateTensor<float>(allocator_info, results_.data(), results_.size(), output_shape, 2);
+
+#ifdef HAVE_CUDA_TOOLKIT
+    if (use_gpu) {
+        try {
+            Ort::MemoryInfo cuda_mem("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault);
+            cuda_allocator_ = new Ort::Allocator(session_, cuda_mem);
+
+            // Allocate GPU input buffer
+            size_t input_bytes = input_mat_.total() * sizeof(float);
+            gpu_input_buffer_ = cuda_allocator_->Alloc(input_bytes);
+            gpu_input_ = Ort::Value::CreateTensor<float>(
+                cuda_mem, static_cast<float*>(gpu_input_buffer_),
+                input_mat_.total(), input_shape, 4);
+
+            // Allocate GPU output buffer
+            size_t output_bytes = results_.size() * sizeof(float);
+            gpu_output_buffer_ = cuda_allocator_->Alloc(output_bytes);
+            gpu_output_ = Ort::Value::CreateTensor<float>(
+                cuda_mem, static_cast<float*>(gpu_output_buffer_),
+                results_.size(), output_shape, 2);
+
+            // Create IO binding
+            io_binding_ = std::make_unique<Ort::IoBinding>(session_);
+            io_binding_->BindInput("x", gpu_input_);
+            io_binding_->BindOutput("logit_box", gpu_output_);
+
+            use_io_binding_ = true;
+            qDebug() << "tracker/neuralnet: Localizer IO Binding enabled";
+        } catch (const Ort::Exception& e) {
+            qDebug() << "tracker/neuralnet: Localizer IO Binding failed:" << e.what();
+            use_io_binding_ = false;
+        }
+    }
+#else
+    (void)use_gpu;
+#endif
+}
+
+Localizer::~Localizer()
+{
+#ifdef HAVE_CUDA_TOOLKIT
+    if (cuda_allocator_) {
+        if (gpu_input_buffer_)
+            cuda_allocator_->Free(gpu_input_buffer_);
+        if (gpu_output_buffer_)
+            cuda_allocator_->Free(gpu_output_buffer_);
+        delete cuda_allocator_;
+    }
+#endif
 }
 
 std::pair<float, cv::Rect2f> Localizer::run(const cv::Mat& frame)
@@ -119,13 +172,28 @@ std::pair<float, cv::Rect2f> Localizer::run(const cv::Mat& frame)
     assert(!input_mat_.empty() && input_mat_.isContinuous());
     assert(input_mat_.cols == INPUT_IMG_WIDTH && input_mat_.rows == INPUT_IMG_HEIGHT);
 
-    const char* input_names[] = { "x" };
-    const char* output_names[] = { "logit_box" };
-
     Timer t;
     t.start();
 
-    session_.Run(Ort::RunOptions{ nullptr }, input_names, &input_val_, 1, output_names, &output_val_, 1);
+#ifdef HAVE_CUDA_TOOLKIT
+    if (use_io_binding_ && io_binding_) {
+        // H2D copy
+        cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0),
+                   input_mat_.total() * sizeof(float), cudaMemcpyHostToDevice);
+
+        // Run with binding
+        session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
+
+        // D2H copy output
+        cudaMemcpy(results_.data(), gpu_output_buffer_,
+                   results_.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    } else
+#endif
+    {
+        const char* input_names[] = { "x" };
+        const char* output_names[] = { "logit_box" };
+        session_.Run(Ort::RunOptions{ nullptr }, input_names, &input_val_, 1, output_names, &output_val_, 1);
+    }
 
     last_inference_time_ = t.elapsed_ms();
 
@@ -164,7 +232,7 @@ std::string PoseEstimator::get_network_output_name(size_t i) const
 #endif
 }
 
-PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& session)
+PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& session, bool use_gpu)
     : model_version_{ session.GetModelMetadata().GetVersion() }, session_{ std::move(session) }, allocator_{ session_, allocator_info }
 {
     using namespace std::literals::string_literals;
@@ -184,12 +252,12 @@ PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& ses
         model_version_ = 1;
 
     const cv::Size input_image_shape = get_input_image_shape(session_);
+    const std::int64_t input_shape[4] = { 1, 1, input_image_shape.height, input_image_shape.width };
 
     scaled_frame_ = cv::Mat(input_image_shape, CV_8U, cv::Scalar(0));
     input_mat_ = cv::Mat(input_image_shape, CV_32F, cv::Scalar(0.f));
 
     {
-        const std::int64_t input_shape[4] = { 1, 1, input_image_shape.height, input_image_shape.width };
         input_val_.push_back(Ort::Value::CreateTensor<float>(allocator_info, input_mat_.ptr<float>(0), input_mat_.total(), input_shape, 4));
     }
 
@@ -258,6 +326,48 @@ PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& ses
 
     assert(input_names_.size() == input_val_.size());
     assert(output_names_.size() == output_val_.size());
+
+#ifdef HAVE_CUDA_TOOLKIT
+    if (use_gpu) {
+        try {
+            Ort::MemoryInfo cuda_mem("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault);
+            cuda_allocator_ = new Ort::Allocator(session_, cuda_mem);
+
+            // Allocate GPU input buffer
+            size_t input_bytes = input_mat_.total() * sizeof(float);
+            gpu_input_buffer_ = cuda_allocator_->Alloc(input_bytes);
+            gpu_input_ = Ort::Value::CreateTensor<float>(
+                cuda_mem, static_cast<float*>(gpu_input_buffer_),
+                input_mat_.total(), input_shape, 4);
+
+            // Create IO binding - bind input only, let outputs be allocated by ORT
+            io_binding_ = std::make_unique<Ort::IoBinding>(session_);
+            io_binding_->BindInput(input_c_names_[0], gpu_input_);
+            // Bind outputs to CUDA memory (ORT allocates them)
+            for (const auto& name : output_c_names_)
+                io_binding_->BindOutput(name, cuda_mem);
+
+            use_io_binding_ = true;
+            qDebug() << "tracker/neuralnet: PoseEstimator IO Binding enabled";
+        } catch (const Ort::Exception& e) {
+            qDebug() << "tracker/neuralnet: PoseEstimator IO Binding failed:" << e.what();
+            use_io_binding_ = false;
+        }
+    }
+#else
+    (void)use_gpu;
+#endif
+}
+
+PoseEstimator::~PoseEstimator()
+{
+#ifdef HAVE_CUDA_TOOLKIT
+    if (cuda_allocator_) {
+        if (gpu_input_buffer_)
+            cuda_allocator_->Free(gpu_input_buffer_);
+        delete cuda_allocator_;
+    }
+#endif
 }
 
 std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, const cv::Rect& box)
@@ -288,8 +398,46 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
 
     try
     {
-        session_.Run(Ort::RunOptions{ nullptr }, input_c_names_.data(), input_val_.data(), input_val_.size(), output_c_names_.data(),
-                     output_val_.data(), output_val_.size());
+#ifdef HAVE_CUDA_TOOLKIT
+        if (use_io_binding_ && io_binding_) {
+            // H2D copy
+            cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0),
+                       input_mat_.total() * sizeof(float), cudaMemcpyHostToDevice);
+
+            // Run with binding
+            session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
+
+            // D2H copy outputs - get them from the binding
+            auto outputs = io_binding_->GetOutputValues();
+            // Map outputs back to our CPU buffers based on output names
+            for (size_t i = 0; i < output_names_.size() && i < outputs.size(); ++i) {
+                const auto& name = output_names_[i];
+                const float* gpu_data = outputs[i].GetTensorData<float>();
+                auto shape = outputs[i].GetTensorTypeAndShapeInfo().GetShape();
+                size_t count = 1;
+                for (auto s : shape) count *= s;
+
+                // Copy to the appropriate output buffer
+                if (name == "pos_size") {
+                    cudaMemcpy(&output_coord_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                } else if (name == "quat") {
+                    cudaMemcpy(&output_quat_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                } else if (name == "box") {
+                    cudaMemcpy(&output_box_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                } else if (name == "rotaxis_scales_tril" || name == "rotaxis_std") {
+                    cudaMemcpy(output_rotaxis_scales_tril_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                } else if (name == "pos_size_std" || name == "pos_size_scales") {
+                    cudaMemcpy(output_coord_scales_std_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                } else if (name == "pos_size_scales_tril") {
+                    cudaMemcpy(output_coord_scales_tril_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                }
+            }
+        } else
+#endif
+        {
+            session_.Run(Ort::RunOptions{ nullptr }, input_c_names_.data(), input_val_.data(), input_val_.size(), output_c_names_.data(),
+                         output_val_.data(), output_val_.size());
+        }
     }
     catch (const Ort::Exception& e)
     {

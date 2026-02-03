@@ -609,6 +609,10 @@ bool NeuralNetTracker::load_and_initialize_model()
 
         auto opts = Ort::SessionOptions{};
 
+        // Enable aggressive graph optimization (fuses operators, optimizes memory)
+        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        qDebug() << "tracker/neuralnet: Graph optimization level: ALL";
+
         // Try to use CUDA GPU acceleration if enabled
         using_gpu_ = false;
         if (settings_.use_gpu)
@@ -617,9 +621,12 @@ bool NeuralNetTracker::load_and_initialize_model()
             {
                 OrtCUDAProviderOptions cuda_opts{};
                 cuda_opts.device_id = 0;
+                cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;  // Find optimal convolution algo
+                cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested - tighter memory allocation
+                cuda_opts.do_copy_in_default_stream = 1;  // Overlap copy and compute
                 opts.AppendExecutionProvider_CUDA(cuda_opts);
                 using_gpu_ = true;
-                qDebug() << "tracker/neuralnet: CUDA GPU acceleration ENABLED";
+                qDebug() << "tracker/neuralnet: CUDA GPU acceleration ENABLED (exhaustive cudnn search, optimized memory)";
             }
             catch (const Ort::Exception& e)
             {
@@ -637,15 +644,18 @@ bool NeuralNetTracker::load_and_initialize_model()
         opts.SetInterOpNumThreads(1);
         allocator_info_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-        localizer_.emplace(allocator_info_, Ort::Session{ env_, convert(localizer_model_path_enc).c_str(), opts });
+        localizer_.emplace(allocator_info_, Ort::Session{ env_, convert(localizer_model_path_enc).c_str(), opts }, using_gpu_);
 
         qDebug() << "Loading pose net " << poseestimator_model_path_enc;
-        poseestimator_.emplace(allocator_info_, Ort::Session{ env_, convert(poseestimator_model_path_enc).c_str(), opts });
+        poseestimator_.emplace(allocator_info_, Ort::Session{ env_, convert(poseestimator_model_path_enc).c_str(), opts }, using_gpu_);
 
-        if (using_gpu_)
-            qDebug() << "tracker/neuralnet: Models loaded successfully with CUDA";
-        else
+        if (using_gpu_) {
+            bool io_ok = localizer_->is_using_io_binding() && poseestimator_->is_using_io_binding();
+            qDebug() << "tracker/neuralnet: Models loaded with CUDA,"
+                     << (io_ok ? "IO Binding active" : "implicit copies");
+        } else {
             qDebug() << "tracker/neuralnet: Models loaded successfully with CPU";
+        }
 
         // Update debug stats with GPU status
         debug_stats_.using_gpu = using_gpu_;

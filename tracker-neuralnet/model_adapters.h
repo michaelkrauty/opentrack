@@ -18,13 +18,16 @@ float sigmoid(float x);
 class Localizer
 {
 public:
-    Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session);
+    Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session,
+              bool use_gpu = false);
+    ~Localizer();
 
     // Returns bounding wrt image coordinate of the input image
     // The preceeding float is the score for being a face normalized to [0,1].
     std::pair<float, cv::Rect2f> run(const cv::Mat& frame);
 
     double last_inference_time_millis() const;
+    bool is_using_io_binding() const { return use_io_binding_; }
 
 private:
     inline static constexpr int INPUT_IMG_WIDTH = 288;
@@ -35,6 +38,15 @@ private:
     Ort::Value input_val_{ nullptr }, output_val_{ nullptr };
     std::array<float, 5> results_;
     double last_inference_time_ = 0;
+
+    // IO Binding support (GPU path)
+    bool use_io_binding_ = false;
+    std::unique_ptr<Ort::IoBinding> io_binding_;
+    Ort::Allocator* cuda_allocator_ = nullptr;
+    void* gpu_input_buffer_ = nullptr;
+    void* gpu_output_buffer_ = nullptr;
+    Ort::Value gpu_input_{nullptr};
+    Ort::Value gpu_output_{nullptr};
 };
 
 class PoseEstimator
@@ -50,7 +62,9 @@ public:
         cv::Matx33f center_size_cov_tril; // Lower triangular factor of Cholesky decomposition
     };
 
-    PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& session);
+    PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& session,
+                  bool use_gpu = false);
+    ~PoseEstimator();
     /** Inference
      *
      * Coordinates are defined wrt. the image space of the input `frame`.
@@ -61,6 +75,7 @@ public:
     cv::Mat last_network_input() const;
     double last_inference_time_millis() const;
     bool has_uncertainty() const { return has_uncertainty_; }
+    bool is_using_io_binding() const { return use_io_binding_; }
 
 private:
     std::string get_network_input_name(size_t i) const;
@@ -87,6 +102,13 @@ private:
     double last_inference_time_ = 0;
     bool has_uncertainty_ = false;
     bool pos_scale_uncertainty_is_matrix_ = false;
+
+    // IO Binding support (GPU path)
+    bool use_io_binding_ = false;
+    std::unique_ptr<Ort::IoBinding> io_binding_;
+    Ort::Allocator* cuda_allocator_ = nullptr;
+    void* gpu_input_buffer_ = nullptr;
+    Ort::Value gpu_input_{nullptr};
 };
 
 // Finds the intensity where x percent of pixels have less intensity than that.

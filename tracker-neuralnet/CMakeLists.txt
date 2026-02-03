@@ -10,6 +10,7 @@ endif()
 find_package(OpenCV QUIET)
 find_package(OpenMP QUIET) # Used to control number of onnx threads.
 find_package(ONNXRuntime QUIET)
+find_package(CUDAToolkit QUIET)
 
 if(OpenCV_FOUND AND ONNXRuntime_FOUND AND OpenMP_FOUND)
     if(MSVC)
@@ -37,6 +38,12 @@ if(OpenCV_FOUND AND ONNXRuntime_FOUND AND OpenMP_FOUND)
     # OpenMP::OpenMP_CXX doesn't set up the -fopenmp linking option, so set it up ourselves.
     if(NOT MSVC)
         target_link_options(${self} PUBLIC ${OpenMP_CXX_FLAGS})
+    endif()
+
+    # CUDA toolkit for IO Binding (pre-allocated GPU buffers)
+    if(CUDAToolkit_FOUND)
+        target_compile_definitions(${self} PRIVATE HAVE_CUDA_TOOLKIT)
+        target_link_libraries(${self} PRIVATE CUDA::cudart)
     endif()
 
     install(
