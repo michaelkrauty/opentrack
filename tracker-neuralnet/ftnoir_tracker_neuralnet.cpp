@@ -406,7 +406,7 @@ bool NeuralNetTracker::detect()
         }
     }
 
-    if (!last_roi_)
+    if (!last_roi_) [[unlikely]]
     {
         // Last iteration the tracker failed to generate a trustworthy
         // roi and the localizer also cannot find a face.
@@ -808,7 +808,7 @@ void NeuralNetTracker::run()
 
             auto [img, res] = camera_->get_frame();
 
-            if (!res)
+            if (!res) [[unlikely]]
             {
                 l.unlock();
                 portable::sleep(100);
@@ -1037,7 +1037,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
 
     // REJECT if velocity exceeds physical limit
     float max_vel = settings_.max_velocity;
-    if (implied_velocity > max_vel)
+    if (implied_velocity > max_vel) [[unlikely]]
     {
         QMutexLocker lck(&stats_mtx_);
         debug_stats_.state = QString("Rejected (v=%1)").arg(int(implied_velocity));
@@ -1048,7 +1048,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     // When innovation < 5mm, Mahalanobis check would trivially pass and
     // simplified update is sufficient. Saves 3x3 matrix inversion per frame.
     constexpr float FAST_PATH_THRESHOLD = 5.0f;  // mm
-    if (innovation_dist < FAST_PATH_THRESHOLD)
+    if (innovation_dist < FAST_PATH_THRESHOLD) [[likely]]
     {
         // Direct update toward measurement (high effective Kalman gain)
         kalman_state_.pos = kalman_state_.pos * 0.2f + measured_pos * 0.8f;
@@ -1081,7 +1081,7 @@ bool NeuralNetTracker::kalman_validate_and_update(const cv::Vec3f& measured_pos,
     float mahal_dist = std::sqrt(std::max(0.f, mahal_dist_sq));
 
     // 5-sigma gate - very permissive, only rejects extreme outliers
-    if (mahal_dist > 5.0f)
+    if (mahal_dist > 5.0f) [[unlikely]]
     {
         QMutexLocker lck(&stats_mtx_);
         debug_stats_.state = QString("Rejected (s=%1)").arg(mahal_dist, 0, 'f', 1);
