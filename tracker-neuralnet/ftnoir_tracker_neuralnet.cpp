@@ -1317,39 +1317,40 @@ void NeuralNetDialog::status_poll()
         auto dbg = tracker_->debug_stats();
 
         // Format rejection state in UI thread (moved from tracking hot path)
-        QString state_str = dbg.state;
+        const char* state_cstr = qPrintable(dbg.state);
+        char state_buf[64];
         if (dbg.last_rejection != RejectionReason::None)
         {
             switch (dbg.last_rejection)
             {
             case RejectionReason::VelocityLimit:
-                state_str = QString("Rejected (v=%1)").arg(int(dbg.rejection_value));
+                snprintf(state_buf, sizeof(state_buf), "Rejected (v=%d)", int(dbg.rejection_value));
+                state_cstr = state_buf;
                 break;
             case RejectionReason::StatisticalOutlier:
-                state_str = QString("Rejected (s=%1)").arg(dbg.rejection_value, 0, 'f', 1);
+                snprintf(state_buf, sizeof(state_buf), "Rejected (s=%.1f)", dbg.rejection_value);
+                state_cstr = state_buf;
                 break;
             default:
                 break;
             }
         }
 
-        QString debugText;
-        debugText += QString("State: %1  [%2]\n").arg(state_str).arg(dbg.backend);
-        debugText += QString("Localizer: conf=%1  size=%2x%3\n")
-            .arg(dbg.localizer_conf, 0, 'f', 2)
-            .arg(dbg.localizer_size.width)
-            .arg(dbg.localizer_size.height);
-        debugText += QString("ROI: %1x%2  IOU=%3\n")
-            .arg(dbg.tracking_roi_size.width)
-            .arg(dbg.tracking_roi_size.height)
-            .arg(dbg.last_iou, 0, 'f', 2);
-        debugText += QString("Kalman: vel=%1mm/s  innov=%2mm\n")
-            .arg(int(dbg.kalman_velocity))
-            .arg(int(dbg.kalman_innovation));
-        debugText += QString("Latency: frame_age=%1ms  total=%2ms")
-            .arg(dbg.frame_age_ms, 0, 'f', 1)
-            .arg(dbg.total_latency_ms, 0, 'f', 1);
-        ui_.debugOutput->setPlainText(debugText);
+        // Use snprintf + single QString::fromUtf8 instead of multiple QString::arg()
+        // This eliminates ~5 QString temporary allocations per poll
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+            "State: %s  [%s]\n"
+            "Localizer: conf=%.2f  size=%dx%d\n"
+            "ROI: %dx%d  IOU=%.2f\n"
+            "Kalman: vel=%dmm/s  innov=%dmm\n"
+            "Latency: frame_age=%.1fms  total=%.1fms",
+            state_cstr, qPrintable(dbg.backend),
+            dbg.localizer_conf, dbg.localizer_size.width, dbg.localizer_size.height,
+            dbg.tracking_roi_size.width, dbg.tracking_roi_size.height, dbg.last_iou,
+            int(dbg.kalman_velocity), int(dbg.kalman_innovation),
+            dbg.frame_age_ms, dbg.total_latency_ms);
+        ui_.debugOutput->setPlainText(QString::fromUtf8(buf));
     }
     ui_.resolution_display->setText(status);
 }
