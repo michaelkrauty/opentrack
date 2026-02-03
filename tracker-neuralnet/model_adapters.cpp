@@ -117,15 +117,24 @@ Localizer::Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session, bo
             Ort::MemoryInfo cuda_mem("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault);
             cuda_allocator_ = new Ort::Allocator(session_, cuda_mem);
 
-            // Allocate GPU input buffer
+            // Allocate pinned (page-locked) host memory for faster H2D/D2H transfers
             size_t input_bytes = input_mat_.total() * sizeof(float);
+            size_t output_bytes = results_.size() * sizeof(float);
+            cudaError_t err1 = cudaHostAlloc(&pinned_input_, input_bytes, cudaHostAllocDefault);
+            cudaError_t err2 = cudaHostAlloc(&pinned_output_, output_bytes, cudaHostAllocDefault);
+            if (err1 != cudaSuccess || err2 != cudaSuccess) {
+                qDebug() << "tracker/neuralnet: Localizer pinned memory allocation failed, using regular memory";
+                if (pinned_input_) { cudaFreeHost(pinned_input_); pinned_input_ = nullptr; }
+                if (pinned_output_) { cudaFreeHost(pinned_output_); pinned_output_ = nullptr; }
+            }
+
+            // Allocate GPU input buffer
             gpu_input_buffer_ = cuda_allocator_->Alloc(input_bytes);
             gpu_input_ = Ort::Value::CreateTensor<float>(
                 cuda_mem, static_cast<float*>(gpu_input_buffer_),
                 input_mat_.total(), input_shape, 4);
 
             // Allocate GPU output buffer
-            size_t output_bytes = results_.size() * sizeof(float);
             gpu_output_buffer_ = cuda_allocator_->Alloc(output_bytes);
             gpu_output_ = Ort::Value::CreateTensor<float>(
                 cuda_mem, static_cast<float*>(gpu_output_buffer_),
@@ -137,7 +146,8 @@ Localizer::Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session, bo
             io_binding_->BindOutput("logit_box", gpu_output_);
 
             use_io_binding_ = true;
-            qDebug() << "tracker/neuralnet: Localizer IO Binding enabled";
+            qDebug() << "tracker/neuralnet: Localizer IO Binding enabled"
+                     << (pinned_input_ ? "(pinned memory)" : "(regular memory)");
         } catch (const Ort::Exception& e) {
             qDebug() << "tracker/neuralnet: Localizer IO Binding failed:" << e.what();
             use_io_binding_ = false;
@@ -151,6 +161,10 @@ Localizer::Localizer(Ort::MemoryInfo& allocator_info, Ort::Session&& session, bo
 Localizer::~Localizer()
 {
 #ifdef HAVE_CUDA_TOOLKIT
+    if (pinned_input_)
+        cudaFreeHost(pinned_input_);
+    if (pinned_output_)
+        cudaFreeHost(pinned_output_);
     if (cuda_allocator_) {
         if (gpu_input_buffer_)
             cuda_allocator_->Free(gpu_input_buffer_);
@@ -177,16 +191,28 @@ std::pair<float, cv::Rect2f> Localizer::run(const cv::Mat& frame)
 
 #ifdef HAVE_CUDA_TOOLKIT
     if (use_io_binding_ && io_binding_) {
-        // H2D copy
-        cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0),
-                   input_mat_.total() * sizeof(float), cudaMemcpyHostToDevice);
+        size_t input_bytes = input_mat_.total() * sizeof(float);
+        size_t output_bytes = results_.size() * sizeof(float);
+
+        // Use pinned memory if available for faster transfers
+        if (pinned_input_) {
+            // Copy to pinned staging buffer, then H2D (faster DMA path)
+            memcpy(pinned_input_, input_mat_.ptr<float>(0), input_bytes);
+            cudaMemcpy(gpu_input_buffer_, pinned_input_, input_bytes, cudaMemcpyHostToDevice);
+        } else {
+            cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0), input_bytes, cudaMemcpyHostToDevice);
+        }
 
         // Run with binding
         session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
 
-        // D2H copy output
-        cudaMemcpy(results_.data(), gpu_output_buffer_,
-                   results_.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        // D2H copy output (use pinned memory if available)
+        if (pinned_output_) {
+            cudaMemcpy(pinned_output_, gpu_output_buffer_, output_bytes, cudaMemcpyDeviceToHost);
+            memcpy(results_.data(), pinned_output_, output_bytes);
+        } else {
+            cudaMemcpy(results_.data(), gpu_output_buffer_, output_bytes, cudaMemcpyDeviceToHost);
+        }
     } else
 #endif
     {
@@ -333,8 +359,15 @@ PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& ses
             Ort::MemoryInfo cuda_mem("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault);
             cuda_allocator_ = new Ort::Allocator(session_, cuda_mem);
 
-            // Allocate GPU input buffer
+            // Allocate pinned (page-locked) host memory for faster H2D transfers
             size_t input_bytes = input_mat_.total() * sizeof(float);
+            cudaError_t err = cudaHostAlloc(&pinned_input_, input_bytes, cudaHostAllocDefault);
+            if (err != cudaSuccess) {
+                qDebug() << "tracker/neuralnet: PoseEstimator pinned memory allocation failed";
+                pinned_input_ = nullptr;
+            }
+
+            // Allocate GPU input buffer
             gpu_input_buffer_ = cuda_allocator_->Alloc(input_bytes);
             gpu_input_ = Ort::Value::CreateTensor<float>(
                 cuda_mem, static_cast<float*>(gpu_input_buffer_),
@@ -348,7 +381,8 @@ PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& ses
                 io_binding_->BindOutput(name, cuda_mem);
 
             use_io_binding_ = true;
-            qDebug() << "tracker/neuralnet: PoseEstimator IO Binding enabled";
+            qDebug() << "tracker/neuralnet: PoseEstimator IO Binding enabled"
+                     << (pinned_input_ ? "(pinned memory)" : "(regular memory)");
         } catch (const Ort::Exception& e) {
             qDebug() << "tracker/neuralnet: PoseEstimator IO Binding failed:" << e.what();
             use_io_binding_ = false;
@@ -362,6 +396,8 @@ PoseEstimator::PoseEstimator(Ort::MemoryInfo& allocator_info, Ort::Session&& ses
 PoseEstimator::~PoseEstimator()
 {
 #ifdef HAVE_CUDA_TOOLKIT
+    if (pinned_input_)
+        cudaFreeHost(pinned_input_);
     if (cuda_allocator_) {
         if (gpu_input_buffer_)
             cuda_allocator_->Free(gpu_input_buffer_);
@@ -400,9 +436,15 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
     {
 #ifdef HAVE_CUDA_TOOLKIT
         if (use_io_binding_ && io_binding_) {
-            // H2D copy
-            cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0),
-                       input_mat_.total() * sizeof(float), cudaMemcpyHostToDevice);
+            size_t input_bytes = input_mat_.total() * sizeof(float);
+
+            // Use pinned memory if available for faster H2D transfer
+            if (pinned_input_) {
+                memcpy(pinned_input_, input_mat_.ptr<float>(0), input_bytes);
+                cudaMemcpy(gpu_input_buffer_, pinned_input_, input_bytes, cudaMemcpyHostToDevice);
+            } else {
+                cudaMemcpy(gpu_input_buffer_, input_mat_.ptr<float>(0), input_bytes, cudaMemcpyHostToDevice);
+            }
 
             // Run with binding
             session_.Run(Ort::RunOptions{nullptr}, *io_binding_);

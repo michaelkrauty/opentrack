@@ -47,6 +47,9 @@ private:
     void* gpu_output_buffer_ = nullptr;
     Ort::Value gpu_input_{nullptr};
     Ort::Value gpu_output_{nullptr};
+    // Pinned memory for faster H2D/D2H transfers
+    float* pinned_input_ = nullptr;
+    float* pinned_output_ = nullptr;
 };
 
 class PoseEstimator
@@ -109,6 +112,8 @@ private:
     Ort::Allocator* cuda_allocator_ = nullptr;
     void* gpu_input_buffer_ = nullptr;
     Ort::Value gpu_input_{nullptr};
+    // Pinned memory for faster H2D transfers
+    float* pinned_input_ = nullptr;
 };
 
 // Finds the intensity where x percent of pixels have less intensity than that.

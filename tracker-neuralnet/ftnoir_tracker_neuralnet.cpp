@@ -658,15 +658,33 @@ bool NeuralNetTracker::load_and_initialize_model()
             {
                 try
                 {
-                    OrtCUDAProviderOptions cuda_opts{};
-                    cuda_opts.device_id = 0;
-                    cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
-                    cuda_opts.arena_extend_strategy = 1;  // kSameAsRequested
-                    cuda_opts.do_copy_in_default_stream = 1;  // Overlap copy and compute
-                    opts.AppendExecutionProvider_CUDA(cuda_opts);
+                    // Use V2 API to enable CUDA Graphs (captures execution graph, reduces kernel launch overhead)
+                    OrtCUDAProviderOptionsV2* cuda_opts_v2 = nullptr;
+                    Ort::ThrowOnError(Ort::GetApi().CreateCUDAProviderOptions(&cuda_opts_v2));
+
+                    // Configure CUDA provider options via key-value pairs
+                    std::vector<const char*> keys = {
+                        "device_id",
+                        "cudnn_conv_algo_search",
+                        "arena_extend_strategy",
+                        "do_copy_in_default_stream",
+                        "enable_cuda_graph"  // Capture graph on first run, replay with reduced overhead
+                    };
+                    std::vector<const char*> values = {
+                        "0",           // device_id
+                        "EXHAUSTIVE",  // cudnn_conv_algo_search
+                        "kSameAsRequested",  // arena_extend_strategy
+                        "1",           // do_copy_in_default_stream
+                        "1"            // enable_cuda_graph
+                    };
+
+                    Ort::ThrowOnError(Ort::GetApi().UpdateCUDAProviderOptions(cuda_opts_v2, keys.data(), values.data(), keys.size()));
+                    opts.AppendExecutionProvider_CUDA_V2(*cuda_opts_v2);
+                    Ort::GetApi().ReleaseCUDAProviderOptions(cuda_opts_v2);
+
                     using_gpu_ = true;
                     backend = "CUDA";
-                    qDebug() << "tracker/neuralnet: CUDA enabled (exhaustive cudnn search)";
+                    qDebug() << "tracker/neuralnet: CUDA enabled (exhaustive cudnn search, CUDA graphs)";
                 }
                 catch (const Ort::Exception& e)
                 {
