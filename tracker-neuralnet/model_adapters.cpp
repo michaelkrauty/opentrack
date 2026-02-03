@@ -10,6 +10,10 @@
 #include <cuda_runtime.h>
 #endif
 
+#if defined(HAVE_OPENCV_CUDA) && defined(HAVE_CUDA_TOOLKIT)
+#include <opencv2/core/cuda_stream_accessor.hpp>
+#endif
+
 #include <QDebug>
 
 namespace neuralnet_tracker_ns
@@ -208,28 +212,35 @@ std::pair<float, cv::Rect2f> Localizer::run(const cv::Mat& frame)
         // Convert to float and normalize: out = in * (1/255) - 0.5
         gpu_scaled_.convertTo(gpu_float_, CV_32FC1, 1.0/255.0, -0.5, cuda_stream_);
 
-        // Copy to ONNX Runtime GPU input buffer
-        // GpuMat may have row padding, so we need to handle the step properly
-        cuda_stream_.waitForCompletion();
+        // Get the underlying CUDA stream for async operations
+        cudaStream_t stream = cv::cuda::StreamAccessor::getStream(cuda_stream_);
+
+        // Async D2D copy to ONNX Runtime GPU input buffer (queued on same stream)
+        // No explicit sync needed - copy executes after preceding OpenCV ops
         if (gpu_float_.isContinuous()) {
-            // Fast path: direct D2D copy
-            cudaMemcpy(gpu_input_buffer_, gpu_float_.data,
-                       input_mat_.total() * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemcpyAsync(gpu_input_buffer_, gpu_float_.data,
+                            input_mat_.total() * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream);
         } else {
-            // GpuMat has padding - use 2D copy to handle stride
-            cudaMemcpy2D(gpu_input_buffer_, gpu_float_.cols * sizeof(float),
-                         gpu_float_.data, gpu_float_.step,
-                         gpu_float_.cols * sizeof(float), gpu_float_.rows,
-                         cudaMemcpyDeviceToDevice);
+            // GpuMat has padding - use 2D async copy to handle stride
+            cudaMemcpy2DAsync(gpu_input_buffer_, gpu_float_.cols * sizeof(float),
+                              gpu_float_.data, gpu_float_.step,
+                              gpu_float_.cols * sizeof(float), gpu_float_.rows,
+                              cudaMemcpyDeviceToDevice, stream);
         }
+
+        // Sync stream before ORT inference (ORT uses its own internal stream)
+        cudaStreamSynchronize(stream);
 
         // Run inference with IO binding
         session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
 
-        // D2H copy output
+        // Async D2H copy output (ORT syncs internally before returning)
         size_t output_bytes = results_.size() * sizeof(float);
         if (pinned_output_) {
-            cudaMemcpy(pinned_output_, gpu_output_buffer_, output_bytes, cudaMemcpyDeviceToHost);
+            cudaMemcpyAsync(pinned_output_, gpu_output_buffer_, output_bytes,
+                            cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
             memcpy(results_.data(), pinned_output_, output_bytes);
         } else {
             cudaMemcpy(results_.data(), gpu_output_buffer_, output_bytes, cudaMemcpyDeviceToHost);
@@ -512,23 +523,31 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
                 // This is faster and works well in most lighting conditions
                 gpu_scaled_.convertTo(gpu_float_, CV_32FC1, 1.0/255.0, -0.5, cuda_stream_);
 
-                // Copy to ONNX Runtime GPU input buffer
-                // GpuMat may have row padding, so we need to handle the step properly
-                cuda_stream_.waitForCompletion();
+                // Get the underlying CUDA stream for async operations
+                cudaStream_t stream = cv::cuda::StreamAccessor::getStream(cuda_stream_);
+
+                // Async D2D copy to ONNX Runtime GPU input buffer (queued on same stream)
+                // No explicit sync needed - copy executes after preceding OpenCV ops
                 if (gpu_float_.isContinuous()) {
-                    cudaMemcpy(gpu_input_buffer_, gpu_float_.data,
-                               input_mat_.total() * sizeof(float), cudaMemcpyDeviceToDevice);
+                    cudaMemcpyAsync(gpu_input_buffer_, gpu_float_.data,
+                                    input_mat_.total() * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream);
                 } else {
-                    cudaMemcpy2D(gpu_input_buffer_, gpu_float_.cols * sizeof(float),
-                                 gpu_float_.data, gpu_float_.step,
-                                 gpu_float_.cols * sizeof(float), gpu_float_.rows,
-                                 cudaMemcpyDeviceToDevice);
+                    // GpuMat has padding - use 2D async copy to handle stride
+                    cudaMemcpy2DAsync(gpu_input_buffer_, gpu_float_.cols * sizeof(float),
+                                      gpu_float_.data, gpu_float_.step,
+                                      gpu_float_.cols * sizeof(float), gpu_float_.rows,
+                                      cudaMemcpyDeviceToDevice, stream);
                 }
 
                 // Download to CPU only if preview/debug display is needed
+                // Queue async on same stream, will complete after D2D copy
                 if (need_debug_output) {
-                    gpu_float_.download(input_mat_);
+                    gpu_float_.download(input_mat_, cuda_stream_);
                 }
+
+                // Sync stream before ORT inference (ORT uses its own internal stream)
+                cudaStreamSynchronize(stream);
 
                 gpu_preprocessing_used = true;
             } catch (const cv::Exception& e) {
@@ -575,7 +594,8 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
             // Run with binding
             session_.Run(Ort::RunOptions{nullptr}, *io_binding_);
 
-            // D2H copy outputs - get them from the binding
+            // Async D2H copy outputs - queue all copies, sync once at end
+            // ORT syncs internally before returning, so outputs are ready in GPU memory
             auto outputs = io_binding_->GetOutputValues();
             for (size_t i = 0; i < output_names_.size() && i < outputs.size(); ++i) {
                 const auto& name = output_names_[i];
@@ -584,20 +604,23 @@ std::optional<PoseEstimator::Face> PoseEstimator::run(const cv::Mat& frame, cons
                 size_t count = 1;
                 for (auto s : shape) count *= s;
 
+                // Use default stream (0) for D2H - async copies batched together
                 if (name == "pos_size") {
-                    cudaMemcpy(&output_coord_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpyAsync(&output_coord_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost, 0);
                 } else if (name == "quat") {
-                    cudaMemcpy(&output_quat_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpyAsync(&output_quat_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost, 0);
                 } else if (name == "box") {
-                    cudaMemcpy(&output_box_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpyAsync(&output_box_[0], gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost, 0);
                 } else if (name == "rotaxis_scales_tril" || name == "rotaxis_std") {
-                    cudaMemcpy(output_rotaxis_scales_tril_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpyAsync(output_rotaxis_scales_tril_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost, 0);
                 } else if (name == "pos_size_std" || name == "pos_size_scales") {
-                    cudaMemcpy(output_coord_scales_std_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpyAsync(output_coord_scales_std_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost, 0);
                 } else if (name == "pos_size_scales_tril") {
-                    cudaMemcpy(output_coord_scales_tril_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpyAsync(output_coord_scales_tril_.val, gpu_data, count * sizeof(float), cudaMemcpyDeviceToHost, 0);
                 }
             }
+            // Single sync after all D2H copies are queued
+            cudaStreamSynchronize(0);
         } else
 #endif
         {
