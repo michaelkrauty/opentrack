@@ -831,8 +831,9 @@ void NeuralNetTracker::run()
             switch (img.channels)
             {
             case 1:
-                grayscale_.create(img.height, img.width, CV_8UC1);
-                color.copyTo(grayscale_);
+                // Zero-copy: wrap the color Mat data as grayscale
+                // Safe because 'color' is a view into 'img' which stays valid until next get_frame()
+                grayscale_ = color;
                 break;
             case 3:
                 cv::cvtColor(color, grayscale_, cv::COLOR_BGR2GRAY);
