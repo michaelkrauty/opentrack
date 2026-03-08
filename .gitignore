@@ -9,3 +9,6 @@
 .gtm/
 .vscode
 .history
+/.cache/
+/opentrack-wrapper-wine.exe
+/opentrack-wrapper-wine.exe.so
